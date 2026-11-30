@@ -23,6 +23,8 @@ import Testing
 
 #if canImport(Glibc)
 import Glibc
+#elseif canImport(Android)
+import Android
 #elseif canImport(Musl)
 import Musl
 #endif
@@ -48,11 +50,14 @@ struct DontFragmentTests {
     )
     #else
     static let ipv4 = (
-        option: ChannelOptions.Types.SocketOption(level: .ip, name: .ip_mtu_discover),
+        option: ChannelOptions.Types.SocketOption(level: .ip, name: NIOBSDSocket.Option(rawValue: IP_MTU_DISCOVER)),
         dontFragment: SocketOptionValue(IP_PMTUDISC_PROBE)
     )
     static let ipv6 = (
-        option: ChannelOptions.Types.SocketOption(level: .ipv6, name: .ipv6_mtu_discover),
+        option: ChannelOptions.Types.SocketOption(
+            level: .ipv6,
+            name: NIOBSDSocket.Option(rawValue: IPV6_MTU_DISCOVER)
+        ),
         dontFragment: SocketOptionValue(IPV6_PMTUDISC_PROBE)
     )
     #endif
@@ -78,8 +83,8 @@ struct DontFragmentTests {
         let channel = try await Self.bindWithDontFragment(host: "::1")
         let value = try await channel.getOption(Self.ipv6.option).get()
         #expect(value == Self.ipv6.dontFragment)
-        #if os(Linux)
-        // Linux sends to IPv4-mapped peers with the IPv4 setting.
+        #if os(Linux) || os(Android)
+        // The Linux kernel sends to IPv4-mapped peers with the IPv4 setting.
         let ipv4Value = try await channel.getOption(Self.ipv4.option).get()
         #expect(ipv4Value == Self.ipv4.dontFragment)
         #endif
