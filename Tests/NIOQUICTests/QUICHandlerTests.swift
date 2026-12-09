@@ -98,17 +98,50 @@ final class QUICHandlerTests: XCTestCase {
     }
 
     func testShutdownGracefully_whenNoOpenConnection() throws {
-        let future = self.serverHandler.shutdownGracefully(deadline: .now())
+        let promise = self.eventLoop.makePromise(of: Void.self)
+        self.serverHandler.shutdownGracefully(deadline: .now(), promise: promise)
 
-        XCTAssertNoThrow(try future.wait())
+        XCTAssertNoThrow(try promise.futureResult.wait())
     }
 
     func testShutdownGracefully_whenAlreadyShutDown() throws {
-        let future = self.serverHandler.shutdownGracefully(deadline: .now())
-        try future.wait()
+        let promise = self.eventLoop.makePromise(of: Void.self)
+        self.serverHandler.shutdownGracefully(deadline: .now(), promise: promise)
+        try promise.futureResult.wait()
 
-        let future2 = self.serverHandler.shutdownGracefully(deadline: .now())
-        try future2.wait()
+        let promise2 = self.eventLoop.makePromise(of: Void.self)
+        self.serverHandler.shutdownGracefully(deadline: .now(), promise: promise2)
+        try promise2.futureResult.wait()
+    }
+
+    func testChannelShouldQuiesce_stopsAcceptingNewConnections() throws {
+        let eventLoop = EmbeddedEventLoop()
+        let channel = EmbeddedChannel(loop: eventLoop)
+        channel.localAddress = try SocketAddress(ipAddress: "127.0.0.0", port: 1234)
+        let acceptedConnections = NIOLockedValueBox<[any Channel]>([])
+        let handler = Self.makeHandlerWithConnectionAccess(
+            channel: channel,
+            channelHandler: NIOLoopBound(MockChannelHandler(), eventLoop: eventLoop),
+            connectionIDLength: Int(QUICConnectionID.randomIDLength),
+            connectionLimits: .unlimited,
+            onConnectionAccepted: { connection in acceptedConnections.withLockedValue { $0.append(connection) } }
+        )
+        try channel.pipeline.syncOperations.addHandler(handler)
+        defer { _ = try? channel.finish() }
+
+        // Accept a connection before quiescing.
+        try self.fireInitial(.random(using: &self.randomNumberGenerator), on: channel)
+        let connection = try XCTUnwrap(acceptedConnections.withLockedValue { $0 }.first)
+
+        // Now fire the `ChannelShouldQuiesceEvent`.
+        channel.pipeline.fireUserInboundEventTriggered(ChannelShouldQuiesceEvent())
+
+        // Any new connection attempt should be dropped.
+        try self.fireInitial(.random(using: &self.randomNumberGenerator), on: channel)
+        XCTAssertEqual(acceptedConnections.withLockedValue { $0 }.count, 1)
+
+        eventLoop.run()
+        XCTAssertNoThrow(try connection.closeFuture.wait())
     }
 
     func testCreateOutboundConnection_whenHandlerHasNoConsumer_fails() throws {
