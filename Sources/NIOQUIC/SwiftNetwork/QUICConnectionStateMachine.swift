@@ -99,7 +99,7 @@ struct QUICConnectionStateMachine: ~Copyable {
             enum DrainingReason {
                 /// Peer sent CONNECTION_CLOSE, optionally with an error
                 case peerInitiated(NIOQUICHelpers.QUICConnectionError?)
-                /// Idle timeout or PTO limit reached
+                /// Idle timeout, PTO limit, or path recovery timeout reached
                 case timeout
             }
 
@@ -124,7 +124,7 @@ struct QUICConnectionStateMachine: ~Copyable {
             enum CloseReason {
                 /// Clean shutdown with no errors
                 case clean
-                /// Idle timeout or PTO limit reached
+                /// Idle timeout, PTO limit, or path recovery timeout reached
                 case timeout
                 /// Abrupt closed locally
                 case abruptClose
@@ -443,7 +443,7 @@ struct QUICConnectionStateMachine: ~Copyable {
 
         // Inspect and convert the error
         if let error = error {
-            // Idle timeout or PTO limit from SwiftNetwork
+            // Idle timeout, PTO limit, or path recovery timeout from SwiftNetwork
             if error.isTimeout {
                 isTimeout = true
                 // No error actions for timeout
