@@ -27,9 +27,11 @@ import Darwin
 @available(anyAppleOS 27, *)
 extension NetworkError {
     /// Whether SwiftNetwork closed the connection because of a timeout: the idle timeout, which closes
-    /// it silently (RFC 9000, Section 10.1), or the limit on how long it may stay in PTO recovery
-    /// (`maxPTODuration`, two minutes by default), which sends CONNECTION_CLOSE with NO_ERROR. Both
-    /// report the same error, and the connection and its streams treat either as a clean close.
+    /// it silently (RFC 9000, Section 10.1), the limit on how long it may stay in PTO recovery
+    /// (`maxPTODuration`, 20 seconds by default), or the client path recovery timeout
+    /// (`pathRecoveryTimeout`, 20 seconds by default), both of which send CONNECTION_CLOSE with
+    /// NO_ERROR. All report the same error, and the connection and its streams treat them as a clean
+    /// close.
     var isTimeout: Bool {
         self == .posix(ETIMEDOUT)
     }
