@@ -16,6 +16,8 @@ public import NIOCore
 
 #if canImport(Glibc)
 import Glibc
+#elseif canImport(Android)
+import Android
 #elseif canImport(Musl)
 import Musl
 #endif
@@ -36,15 +38,19 @@ public enum QUICDontFragment {
         option: ChannelOptions.Types.SocketOption(level: .ipv6, name: .ipv6_dontfrag),
         value: SocketOptionValue(1)
     )
-    #elseif os(Linux)
+    #elseif os(Linux) || os(Android)
     // PROBE sets the bit like DO does, but ignores the path MTU the kernel learned from ICMP: QUIC
-    // discovers the path MTU itself.
+    // discovers the path MTU itself. NIOCore names these options on Linux only, so they're built
+    // from the kernel constants, which Android shares.
     private static let ipv4 = (
-        option: ChannelOptions.Types.SocketOption(level: .ip, name: .ip_mtu_discover),
+        option: ChannelOptions.Types.SocketOption(level: .ip, name: NIOBSDSocket.Option(rawValue: IP_MTU_DISCOVER)),
         value: SocketOptionValue(IP_PMTUDISC_PROBE)
     )
     private static let ipv6 = (
-        option: ChannelOptions.Types.SocketOption(level: .ipv6, name: .ipv6_mtu_discover),
+        option: ChannelOptions.Types.SocketOption(
+            level: .ipv6,
+            name: NIOBSDSocket.Option(rawValue: IPV6_MTU_DISCOVER)
+        ),
         value: SocketOptionValue(IPV6_PMTUDISC_PROBE)
     )
     #endif
@@ -57,15 +63,15 @@ public enum QUICDontFragment {
     ///
     /// The related socket options are `IP_DONTFRAG` / `IPV6_DONTFRAG` on Darwin and
     /// `IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER` with the value `IPV6_PMTUDISC_PROBE`
-    /// on Linux.
+    /// on Linux and Android.
     ///
     /// - Parameter channel: A UDP channel bound to an IPv4 or IPv6 address.
     /// - Throws: ``QUICError/noLocalAddress`` if the channel isn't bound,
     ///   `ChannelError.operationUnsupported` if it's bound to a Unix domain socket or doesn't
     ///   support synchronous options.
-    /// - Precondition: The platform is Darwin or Linux.
+    /// - Precondition: The platform is Darwin, Linux or Android.
     public static func set(on channel: any Channel) throws {
-        #if canImport(Darwin) || os(Linux)
+        #if canImport(Darwin) || os(Linux) || os(Android)
         guard let options = channel.syncOptions else {
             throw ChannelError.operationUnsupported
         }
@@ -77,9 +83,9 @@ public enum QUICDontFragment {
             try options.setOption(Self.ipv4.option, value: Self.ipv4.value)
         case .v6:
             try options.setOption(Self.ipv6.option, value: Self.ipv6.value)
-            #if os(Linux)
-            // Linux sends to IPv4-mapped peers with the IPv4 setting. Darwin applies the IPv6
-            // option to them and rejects the IPv4 one on IPv6 sockets.
+            #if os(Linux) || os(Android)
+            // The Linux kernel sends to IPv4-mapped peers with the IPv4 setting. Darwin applies
+            // the IPv6 option to them and rejects the IPv4 one on IPv6 sockets.
             try options.setOption(Self.ipv4.option, value: Self.ipv4.value)
             #endif
         case .unixDomainSocket:
