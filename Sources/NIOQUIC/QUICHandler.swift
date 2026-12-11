@@ -12,12 +12,12 @@
 //
 //===----------------------------------------------------------------------===//
 
-import Logging
-import NIOCore
+public import Logging
+public import NIOCore
 @_spi(ProtocolProvider) import SwiftNetwork
 import X509
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 private enum MultiplexerContinuation<Consumer: QUICStreamConsumer & ~Copyable> {
     case connectionMultiplexerContinuation(
         any ConnectionMultiplexerContinuation<QUICConnectionChannel<Consumer>>
@@ -72,7 +72,7 @@ private enum MultiplexerContinuation<Consumer: QUICStreamConsumer & ~Copyable> {
 /// }.get()
 /// ```
 ///
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 public final class QUICHandler<Consumer: QUICStreamConsumer & ~Copyable> {
     private enum State {
         case accepting
@@ -173,18 +173,14 @@ public final class QUICHandler<Consumer: QUICStreamConsumer & ~Copyable> {
         )
     }
 
-    /// Shuts the server down gracefully.
+    /// Shuts the server down gracefully, unless a shutdown has already begun.
     ///
     /// - Parameters:
     ///     - deadline: Deadline until connections are closed gracefully. Afterwards they will be forcibly closed.
-    /// - Returns: A future that is notified once the server is closed.
-    public func shutdownGracefully(deadline: NIODeadline) -> EventLoopFuture<Void> {
-        let promise = self.eventLoop.makePromise(of: Void.self)
-        self.shutdownGracefully(deadline: deadline, promise: promise)
-        return promise.futureResult
-    }
-
-    private func shutdownGracefully(deadline: NIODeadline, promise: EventLoopPromise<Void>) {
+    ///       When `nil`, no time limit is enforced for connections to close. Note that this argument is only used if
+    ///       the server is in the `.accepting` state.
+    ///     - promise: Completed once the server is closed.
+    func shutdownGracefully(deadline: NIODeadline?, promise: EventLoopPromise<Void>) {
         self.eventLoop.assertInEventLoop()
 
         switch self.state {
@@ -465,7 +461,7 @@ extension QUICHandler: Sendable where Consumer: ~Copyable {}
 ///
 /// Streams are surfaced as child channels rather than to a ``QUICStreamConsumer``, so these
 /// entry points are only available when the handler's consumer is ``QUICStreamChannels``.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICHandler where Consumer == QUICStreamChannels {
     /// Creates a new ``QUICHandler`` and a ``QUICHandler/ConnectionMultiplexer``.
     ///
@@ -681,7 +677,7 @@ extension QUICHandler where Consumer == QUICStreamChannels {
 }
 
 /// The ``QUICStreamConsumer`` based stream API.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICHandler where Consumer: ~Copyable {
     /// Initialises a new ``QUICHandler`` whose streams are serviced by a consumer.
     ///
@@ -764,7 +760,7 @@ extension QUICHandler where Consumer: ~Copyable {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICHandler: ChannelInboundHandler where Consumer: ~Copyable {
     public typealias InboundIn = AddressedEnvelope<ByteBuffer>
     public typealias OutboundOut = AddressedEnvelope<ByteBuffer>
@@ -820,7 +816,8 @@ extension QUICHandler: ChannelInboundHandler where Consumer: ~Copyable {
 
     public func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         self.expectingChannelReadComplete = true
-        let addressedEnvelope = self.unwrapInboundIn(data)
+        // Use a specific type for the generic to allow the compiler to specialize the calls.
+        let addressedEnvelope = QUICHandler<QUICStreamChannels>.unwrapInboundIn(data)
 
         let header = addressedEnvelope.data.parseQUICPacketHeader(
             destinationIDLength: self.connectionIDGenerator.connectionIDLength
@@ -992,15 +989,15 @@ extension QUICHandler: ChannelInboundHandler where Consumer: ~Copyable {
     public func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         switch event {
         case is ChannelShouldQuiesceEvent:
-            let promise = context.eventLoop.makePromise(of: Void.self).assumeIsolated()
-            promise.futureResult.whenComplete { _ in
+            let promise = context.eventLoop.makePromise(of: Void.self)
+            promise.futureResult.assumeIsolated().whenComplete { _ in
                 context.close(promise: nil)
             }
 
-            self.connectionRegistry.shutdownConnections(
-                deadline: .now() + .minutes(1),
-                promise: promise
-            )
+            let deadline = self.quicConfiguration.maxGracefulShutdownDuration.map {
+                context.eventLoop.now + TimeAmount($0)
+            }
+            self.shutdownGracefully(deadline: deadline, promise: promise)
 
         default:
             self.connectionRegistry.notifyParentChannelUserInboundEventTriggered(event)
@@ -1189,40 +1186,7 @@ extension QUICHandler: ChannelInboundHandler where Consumer: ~Copyable {
     }
 }
 
-@available(anyAppleOS 26, *)
-public struct QUICHandlerHandle: Sendable {
-    private let _shutdownGracefully: NIOLoopBound<(NIODeadline) -> EventLoopFuture<Void>>
-
-    internal init<Consumer: QUICStreamConsumer & ~Copyable>(
-        wrapping handler: QUICHandler<Consumer>,
-        eventLoop: any EventLoop
-    ) {
-        // Wrap the function to drop the generics.
-        let fn: (NIODeadline) -> EventLoopFuture<Void> = {
-            handler.shutdownGracefully(deadline: $0)
-        }
-
-        self._shutdownGracefully = NIOLoopBound(fn, eventLoop: eventLoop)
-    }
-
-    /// Shuts the server down gracefully.
-    ///
-    /// - Parameters:
-    ///     - deadline: Deadline until connections are closed gracefully. Afterwards they will be forcibly closed.
-    /// - Returns: A future that is notified once the server is closed.
-    public func shutdownGracefully(deadline: NIODeadline) async throws {
-        try await self._shutdownGracefully.flatSubmit { $0(deadline) }.get()
-    }
-}
-
-@available(anyAppleOS 26, *)
-extension QUICHandler where Consumer: ~Copyable {
-    public func makeHandle() -> QUICHandlerHandle {
-        QUICHandlerHandle(wrapping: self, eventLoop: self.eventLoop)
-    }
-}
-
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICHandler where Consumer: ~Copyable {
     internal func writeDatagram(
         _ envelope: AddressedEnvelope<ByteBuffer>,
@@ -1241,7 +1205,10 @@ extension QUICHandler where Consumer: ~Copyable {
             ]
         )
         self.didWrite = true
-        context.write(QUICHandler.wrapOutboundOut(envelope), promise: promise)
+        // Do not use `wrapOutboundOut` as it's generic over `Self`, which is generic
+        // over the consumer and does not get specialized, requiring a dynamic casts
+        // on every datagram.
+        context.write(NIOAny(envelope), promise: promise)
     }
 
     internal func flush() {
@@ -1258,7 +1225,7 @@ extension QUICHandler where Consumer: ~Copyable {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICHandler where Consumer: ~Copyable {
     struct ChildView: QUICTransport {
         private let handler: QUICHandler
@@ -1285,11 +1252,11 @@ extension QUICHandler where Consumer: ~Copyable {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 @available(*, unavailable)
 extension QUICHandler.ChildView: Sendable where Consumer: ~Copyable {}
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICHandler where Consumer: ~Copyable {
     struct RegistrarView: QUICConnectionIDRegistrar {
         private let handler: QUICHandler
@@ -1315,11 +1282,11 @@ extension QUICHandler where Consumer: ~Copyable {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 @available(*, unavailable)
 extension QUICHandler.RegistrarView: Sendable where Consumer: ~Copyable {}
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICHandler where Consumer: ~Copyable {
     private func makeQUICConnectionChannel(
         quicConnection: SwiftNetworkQUICConnection<Consumer>,
@@ -1368,7 +1335,7 @@ struct ConnectionHandle: Hashable, Sendable {
 }
 
 /// Create a connection admission control for the given connection limits.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 private func makeConnectionAdmissionController(
     for connectionLimits: QUICConnectionLimits,
     logger: Logger,

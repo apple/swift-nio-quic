@@ -21,14 +21,13 @@ struct QUICStatelessResetTokenGeneratorTests {
     private static let key = [UInt8](repeating: 0xAB, count: 32)
     private static let otherKey = [UInt8](repeating: 0xCD, count: 32)
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     private func makeConnectionID(_ byte: UInt8) -> QUICConnectionID {
         QUICConnectionID(bytes: InlineArray<20, UInt8>(repeating: byte), length: 8)
     }
 
-    @Test
-    @available(anyAppleOS 26, *)
-    func tokenIsStableForTheSameKeyAndConnectionID() {
+    @available(anyAppleOS 27, *)
+    @Test func tokenIsStableForTheSameKeyAndConnectionID() {
         let connectionID = self.makeConnectionID(1)
         let generator = QUICStatelessResetToken.HMACSHA256Generator(key: Self.key)
         let other = QUICStatelessResetToken.HMACSHA256Generator(key: Self.key)
@@ -38,17 +37,15 @@ struct QUICStatelessResetTokenGeneratorTests {
         #expect(generator.token(for: connectionID) == other.token(for: connectionID))
     }
 
-    @Test
-    @available(anyAppleOS 26, *)
-    func tokenDiffersPerConnectionID() {
+    @available(anyAppleOS 27, *)
+    @Test func tokenDiffersPerConnectionID() {
         let generator = QUICStatelessResetToken.HMACSHA256Generator(key: Self.key)
 
         #expect(generator.token(for: self.makeConnectionID(1)) != generator.token(for: self.makeConnectionID(2)))
     }
 
-    @Test
-    @available(anyAppleOS 26, *)
-    func tokenDiffersPerKey() {
+    @available(anyAppleOS 27, *)
+    @Test func tokenDiffersPerKey() {
         let connectionID = self.makeConnectionID(1)
 
         #expect(
@@ -57,9 +54,8 @@ struct QUICStatelessResetTokenGeneratorTests {
         )
     }
 
-    @Test
-    @available(anyAppleOS 26, *)
-    func keyIsGeneratedWhenNoneIsConfigured() {
+    @available(anyAppleOS 27, *)
+    @Test func keyIsGeneratedWhenNoneIsConfigured() {
         let connectionID = self.makeConnectionID(1)
 
         #expect(
@@ -68,9 +64,8 @@ struct QUICStatelessResetTokenGeneratorTests {
         )
     }
 
-    @Test
-    @available(anyAppleOS 26, *)
-    func resetPacketEndsWithTheTokenAndLooksLikeAShortHeader() throws {
+    @available(anyAppleOS 27, *)
+    @Test func resetPacketEndsWithTheTokenAndLooksLikeAShortHeader() throws {
         let connectionID = self.makeConnectionID(1)
         let generator = QUICStatelessResetToken.HMACSHA256Generator(key: Self.key)
 
@@ -90,9 +85,8 @@ struct QUICStatelessResetTokenGeneratorTests {
         #expect(packet.readableBytes >= 21)
     }
 
-    @Test
-    @available(anyAppleOS 26, *)
-    func resetPacketIsSmallerThanThePacketThatTriggeredIt() throws {
+    @available(anyAppleOS 27, *)
+    @Test func resetPacketIsSmallerThanThePacketThatTriggeredIt() throws {
         let generator = QUICStatelessResetToken.HMACSHA256Generator(key: Self.key)
 
         // RFC 9000 § 10.3.3: every reset must be smaller than its trigger, so an exchange of
@@ -109,9 +103,22 @@ struct QUICStatelessResetTokenGeneratorTests {
         }
     }
 
-    @Test
-    @available(anyAppleOS 26, *)
-    func noResetPacketWhenTheTriggerIsTooSmall() {
+    @available(anyAppleOS 27, *)
+    @Test func noResetPacketAsLargeAsItsTrigger() {
+        let generator = QUICStatelessResetToken.HMACSHA256Generator(key: Self.key)
+
+        // SwiftNetwork's default reset is 38 bytes, so a 38-byte trigger is the boundary: the
+        // reset has to shrink, or not be sent at all.
+        let packet = generator.statelessResetPacket(
+            for: self.makeConnectionID(1),
+            triggeringPacketLength: 38,
+            allocator: ByteBufferAllocator()
+        )
+        #expect((packet?.readableBytes ?? 0) < 38)
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func noResetPacketWhenTheTriggerIsTooSmall() {
         let generator = QUICStatelessResetToken.HMACSHA256Generator(key: Self.key)
 
         // A reset needs 5 unpredictable bytes plus the 16-byte token, so nothing valid fits into

@@ -19,7 +19,7 @@ import NIOQUICHelpers
 /// Pulling a stream from the iterator with ``next()`` means its events are considered consumed and
 /// won't be presented again. If a stream _isn't_ pulled from the iterator then it (and its events)
 /// will be included in the next visit.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 public struct QUICStreamIterator<Consumer: QUICStreamConsumer & ~Copyable>: ~Copyable, ~Escapable {
     /// The handle and events that the last call to `next()` returned.
     @usableFromInline
@@ -51,10 +51,10 @@ public struct QUICStreamIterator<Consumer: QUICStreamConsumer & ~Copyable>: ~Cop
     }
 
     deinit {
-        // Finish the last visit (in case the iterator wasn't completely consumed).
-        if let pending = self._pending {
-            self._table.finishVisit(pending.handle, presented: pending.presented)
-        }
+        precondition(
+            self._pending == nil,
+            "QUICStreamIterator dropped with a visit pending: call _finishVisit(), as drain(into:) does"
+        )
     }
 
     /// The next stream to service, or `nil` if there are none left.
@@ -96,6 +96,6 @@ public struct QUICStreamIterator<Consumer: QUICStreamConsumer & ~Copyable>: ~Cop
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 @available(*, unavailable)
 extension QUICStreamIterator: Sendable where Consumer: ~Copyable {}

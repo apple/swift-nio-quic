@@ -18,7 +18,7 @@ import NIOConcurrencyHelpers
 import NIOCore
 import NIOEmbedded
 import NIOQUICHelpers
-@_spi(ProtocolProvider) import SwiftNetwork
+@_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetwork
 import Synchronization
 import Testing
 
@@ -26,7 +26,7 @@ import Testing
 
 @Suite
 struct QUICChannelStreamHandlerTests {
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("autoRead can be configured on stream channel")
     func testConfigureAutoReadOnStreamChannel() throws {
         try Self.withServerStream { streamChannel in
@@ -49,7 +49,7 @@ struct QUICChannelStreamHandlerTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("Calling read twice is idempotent and does not double-deliver")
     func callingReadTwiceIsIdempotent() throws {
         try Self.withServerStream { streamChannel in
@@ -68,14 +68,14 @@ struct QUICChannelStreamHandlerTests {
             // Data arrives once.
             let testData = ByteBuffer(string: "test")
             streamChannel._testOnly_appendToBufferedReadData(testData)
-            streamChannel.handleInboundDataAvailableEvent(.init())
+            streamChannel.deliverInboundDataAvailableEvent()
 
             // The buffer should be drained exactly once.
             #expect(recorder.events == [.read, .read, .channelRead(testData), .channelReadComplete])
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("read called before inbound data arrives", arguments: [true, false])
     func readCalledBeforeInboundDataArrives(autoRead: Bool) throws {
         try Self.withServerStream { streamChannel in
@@ -95,7 +95,7 @@ struct QUICChannelStreamHandlerTests {
             // Now simulate data arriving from the network.
             let testData = ByteBuffer(string: "test")
             streamChannel._testOnly_appendToBufferedReadData(testData)
-            streamChannel.handleInboundDataAvailableEvent(.init())
+            streamChannel.deliverInboundDataAvailableEvent()
 
             // The data should be delivered downstream.
             #expect(recorder.channelReadCount == 1)
@@ -127,7 +127,7 @@ struct QUICChannelStreamHandlerTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("read called after inbound data arrives", arguments: [true, false])
     func readCalledAfterInboundDataArrives(autoRead: Bool) throws {
         try Self.withServerStream { streamChannel in
@@ -141,7 +141,7 @@ struct QUICChannelStreamHandlerTests {
             // Simulate data arriving from the network.
             let testData = ByteBuffer(string: "test")
             streamChannel._testOnly_appendToBufferedReadData(testData)
-            streamChannel.handleInboundDataAvailableEvent(.init())
+            streamChannel.deliverInboundDataAvailableEvent()
 
             // Since the downstream has not requested a read, the data should not be delivered downstream just yet.
             #expect(recorder.channelReadCount == 0)
@@ -181,7 +181,7 @@ struct QUICChannelStreamHandlerTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("Interleaved read requests and inbound data arrival", arguments: [true, false])
     func interleavedReadRequestsAndInboundDataArrival(autoRead: Bool) throws {
         try Self.withServerStream { streamChannel in
@@ -195,7 +195,7 @@ struct QUICChannelStreamHandlerTests {
             // Data arrives from the network before `read` is called.
             let testData = ByteBuffer(string: "test")
             streamChannel._testOnly_appendToBufferedReadData(testData)
-            streamChannel.handleInboundDataAvailableEvent(.init())
+            streamChannel.deliverInboundDataAvailableEvent()
 
             // Since the downstream has not requested a read, the data should not be delivered downstream just yet.
             #expect(recorder.channelReadCount == 0)
@@ -213,7 +213,7 @@ struct QUICChannelStreamHandlerTests {
             for i in 1...3 {
                 let testData = ByteBuffer(string: "test\(i)")
                 streamChannel._testOnly_appendToBufferedReadData(testData)
-                streamChannel.handleInboundDataAvailableEvent(.init())
+                streamChannel.deliverInboundDataAvailableEvent()
             }
 
             switch autoRead {
@@ -269,7 +269,7 @@ struct QUICChannelStreamHandlerTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("FIN-only packet fires channelReadComplete with no data")
     func finOnlyFiresChannelReadComplete() throws {
         try Self.withServerStream { streamChannel in
@@ -280,7 +280,7 @@ struct QUICChannelStreamHandlerTests {
 
             // FIN arrives with no data.
             _ = try streamChannel.streamStateMachine.receiveFin(finalSize: 0)
-            streamChannel.handleInboundDataAvailableEvent(.init())
+            streamChannel.deliverInboundDataAvailableEvent()
 
             streamChannel.pipeline.read()
 
@@ -289,7 +289,7 @@ struct QUICChannelStreamHandlerTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("Packet with FIN delivered to a pending read request")
     func finPacketDeliveredToPendingReadRequest() throws {
         try Self.withServerStream { streamChannel in
@@ -305,7 +305,7 @@ struct QUICChannelStreamHandlerTests {
             streamChannel._testOnly_appendToBufferedReadData(testData)
             // Tell the state machine we have received a FIN.
             _ = try streamChannel.streamStateMachine.receiveFin(finalSize: 0)
-            streamChannel.handleInboundDataAvailableEvent(.init())
+            streamChannel.deliverInboundDataAvailableEvent()
 
             // Since the downstream has not requested a read, the data should not be delivered downstream just yet.
             #expect(recorder.channelReadCount == 0)
@@ -327,7 +327,7 @@ struct QUICChannelStreamHandlerTests {
 
     /// A flush with only empty buffers must not build frames it never sends; dropping an unfinalized
     /// `Frame` traps in its deinit.
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("Flushing an empty buffer does not trap")
     func flushingEmptyBufferDoesNotTrap() throws {
         try Self.withServerStream { streamChannel in
@@ -342,7 +342,7 @@ struct QUICChannelStreamHandlerTests {
 
     /// `handleDisconnectedEvent` can fire on an already-detached stream (e.g. connection-level close);
     /// we shouldn't leak the close promise.
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("handleDisconnectedEvent still resolves closeFuture when linkage is already detached")
     func handleDisconnectedEventResolvesCloseFutureWhenLinkageAlreadyDetached() throws {
         try Self.withServerStream { streamChannel in
@@ -357,6 +357,8 @@ struct QUICChannelStreamHandlerTests {
             switch streamChannel.swiftNetworkStreamHandle.invokeDetach() {
             case .proceed:
                 break
+            case .skipNotAttached:
+                Issue.record("Pre-condition: handle should have been attached")
             case .skipAlreadyDetached:
                 Issue.record("Pre-condition: handle should have been attached")
             }
@@ -368,7 +370,7 @@ struct QUICChannelStreamHandlerTests {
             #expect(isActiveBefore)
 
             // Fire `handleDisconnectedEvent`, actually perform the full close
-            streamChannel.handleDisconnectedEvent(.init(), error: nil)
+            streamChannel.deliverDisconnectedEvent(error: nil)
 
             // `_close` defers its body to the next event-loop tick; flush.
             (streamChannel.eventLoop as! EmbeddedEventLoop).run()
@@ -383,11 +385,9 @@ struct QUICChannelStreamHandlerTests {
         }
     }
 
-    /// `handleDisconnectedEvent` must flip `_isActive` synchronously; deferring
-    /// races the multiplexer's `removeHandlers` and drops `fireChannelInactive`.
-    @available(anyAppleOS 26, *)
-    @Test("handleDisconnectedEvent flips _isActive synchronously")
-    func handleDisconnectedEventFlipsIsActiveSynchronously() throws {
+    @available(anyAppleOS 27, *)
+    @Test("A disconnected event flips _isActive before its entry returns")
+    func disconnectedEventFlipsIsActiveBeforeItsEntryReturns() throws {
         try Self.withServerStream { streamChannel in
             // Set up the normal case: linkage attached, channel active.
             streamChannel._isActive.store(true, ordering: .sequentiallyConsistent)
@@ -396,17 +396,17 @@ struct QUICChannelStreamHandlerTests {
             let isActiveBefore = streamChannel.isActive
             #expect(isActiveBefore)
 
-            // Fire `handleDisconnectedEvent`. After it returns —
+            // Deliver the disconnected event. After the entry returns —
             // *without* having drained the event loop — `_isActive` must
             // already be `false`. If the cascade were deferred via
             // `eventLoop.execute` (the pre-fix shape), `_isActive` would
             // still be `true` here.
-            streamChannel.handleDisconnectedEvent(.init(), error: nil)
+            streamChannel.deliverDisconnectedEvent(error: nil)
 
             let isActiveAfterImmediately = streamChannel.isActive
             #expect(
                 !isActiveAfterImmediately,
-                "handleDisconnectedEvent must flip _isActive synchronously to resolve _closePromise on the same tick as the stream handler is detached"
+                "A disconnected event must flip _isActive before its entry returns, to resolve _closePromise on the same tick as the stream handler is detached"
             )
 
             // Drain the deferred pipeline body.
@@ -414,7 +414,154 @@ struct QUICChannelStreamHandlerTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
+    @Test("A disconnect closes the stream with its error, unless it's an idle timeout", arguments: [true, false])
+    func disconnectErrorReachesThePipelineUnlessItsAnIdleTimeout(idleTimeout: Bool) throws {
+        try Self.withServerStream { streamChannel in
+            streamChannel._isActive.store(true, ordering: .sequentiallyConsistent)
+            let recorder = RecordingHandler()
+            try streamChannel.pipeline.syncOperations.addHandler(recorder)
+
+            let error =
+                idleTimeout
+                ? NetworkError.posix(ETIMEDOUT)
+                : NetworkError(quicApplicationError: 10, reason: "test")
+            streamChannel.deliverDisconnectedEvent(error: error)
+
+            // The error, if any, comes first: `channelInactive` is the last thing the pipeline sees.
+            #expect(recorder.events == (idleTimeout ? [] : [.errorCaught]) + [.channelInactive, .channelUnregistered])
+
+            // `_close` defers the rest of its body to the next event-loop tick.
+            (streamChannel.eventLoop as! EmbeddedEventLoop).run()
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test("The close promise completes when the channel is already inactive")
+    func closePromiseCompletesWithTheChannelInactive() throws {
+        try Self.withServerStream { streamChannel in
+            streamChannel._isActive.store(true, ordering: .sequentiallyConsistent)
+            let activeWhenClosed = NIOLockedValueBox<Bool?>(nil)
+            let promise = streamChannel.eventLoop.makePromise(of: Void.self)
+            promise.futureResult.whenComplete { _ in
+                activeWhenClosed.withLockedValue { $0 = streamChannel.isActive }
+            }
+
+            streamChannel.close(promise: promise)
+
+            #expect(activeWhenClosed.withLockedValue { $0 } == false)
+            (streamChannel.eventLoop as! EmbeddedEventLoop).run()
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test("Several data events in one batch make one read burst, even with a read issued before it's delivered")
+    func severalDataEventsInOneBatchMakeOneReadBurst() throws {
+        try Self.withServerStream(autoRead: false) { streamChannel in
+            let recorder = RecordingHandler()
+            try streamChannel.pipeline.syncOperations.addHandler(recorder)
+            streamChannel.pipeline.read()
+
+            // Runs ahead of the queued read, and issues another one before that is delivered.
+            let promise = streamChannel.eventLoop.makePromise(of: Void.self)
+            promise.futureResult.assumeIsolated().whenSuccess { streamChannel.pipeline.read() }
+
+            let first = ByteBuffer(string: "first")
+            let second = ByteBuffer(string: "second")
+            streamChannel.callouts.enter(as: streamChannel) { eventContext in
+                streamChannel.callouts.add(.completePromise(promise, .success(())), in: &eventContext)
+                streamChannel._testOnly_appendToBufferedReadData(first)
+                streamChannel.handleInboundDataAvailableEvent(for: InstanceIdentifier(), in: &eventContext)
+                streamChannel._testOnly_appendToBufferedReadData(second)
+                streamChannel.handleInboundDataAvailableEvent(for: InstanceIdentifier(), in: &eventContext)
+            }
+
+            // One read and one read complete, for both reads.
+            let both = ByteBuffer(string: "firstsecond")
+            #expect(recorder.events == [.read, .read, .channelRead(both), .channelReadComplete])
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test("A stream closed from channelRead sees nothing more of that batch")
+    func aStreamClosedFromChannelReadSeesNothingMoreOfThatBatch() throws {
+        try Self.withServerStream { streamChannel in
+            streamChannel._isActive.store(true, ordering: .sequentiallyConsistent)
+            let recorder = RecordingHandler()
+            try streamChannel.pipeline.syncOperations.addHandlers([recorder, CloseOnReadHandler()])
+            streamChannel.pipeline.read()
+
+            // Data and a FIN: the batch queues `inputClosed` and `channelReadComplete` behind the
+            // read, and the read complete would issue an auto-read.
+            let testData = ByteBuffer(string: "test")
+            streamChannel._testOnly_appendToBufferedReadData(testData)
+            _ = try streamChannel.streamStateMachine.receiveFin(finalSize: 0)
+            streamChannel.deliverInboundDataAvailableEvent()
+
+            #expect(recorder.events == [.read, .channelRead(testData), .channelInactive, .channelUnregistered])
+
+            // `_close` defers the rest of its body to the next event-loop tick.
+            (streamChannel.eventLoop as! EmbeddedEventLoop).run()
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test("isActive follows the delivered events", arguments: [false, true])
+    func isActiveFollowsTheDeliveredEvents(closedFirst: Bool) throws {
+        try Self.withServerStream { streamChannel in
+            let recorder = RecordingHandler()
+            try streamChannel.pipeline.syncOperations.addHandler(recorder)
+
+            streamChannel.callouts.enter(as: streamChannel) { eventContext in
+                if closedFirst {
+                    streamChannel.callouts.add(
+                        .streamClosed(streamChannel, promise: nil, error: nil),
+                        in: &eventContext
+                    )
+                }
+                streamChannel.callouts.add(.streamActive(streamChannel), in: &eventContext)
+                #expect(!streamChannel.isActive)
+            }
+
+            #expect(streamChannel.isActive == !closedFirst)
+            #expect(recorder.events == (closedFirst ? [] : [.channelActive]))
+            (streamChannel.eventLoop as! EmbeddedEventLoop).run()
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test("A stream closed while attached unregisters only once its flow's disconnect detaches it")
+    func closedStreamUnregistersOnceDetached() throws {
+        try Self.withServerStream { streamChannel in
+            streamChannel.close(promise: nil)
+            (streamChannel.eventLoop as! EmbeddedEventLoop).run()
+
+            // The close has completed, and the flow still has the handler as its upper.
+            let isAttached = streamChannel.swiftNetworkStreamHandle.isAttached
+            #expect(isAttached)
+            try #require(!streamChannel.identifier.isNone)
+
+            streamChannel.deliverDisconnectedEvent(error: nil)
+            #expect(streamChannel.identifier.isNone)
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test("A stream closed while attached unregisters once stop detaches it")
+    func closedStreamUnregistersOnceStopDetachesIt() throws {
+        try Self.withServerStream { streamChannel in
+            streamChannel.close(promise: nil)
+            (streamChannel.eventLoop as! EmbeddedEventLoop).run()
+            try #require(!streamChannel.identifier.isNone)
+
+            streamChannel.fromExternal { eventContext in
+                streamChannel.stop(detachFromLowerProtocol: true, in: &eventContext)
+            }
+            #expect(streamChannel.identifier.isNone)
+        }
+    }
+
+    @available(anyAppleOS 27, *)
     @Test("closeAllStreams resolves the close future of a stream", arguments: [true, false])
     func closeAllStreamsResolvesCloseFuture(active: Bool) throws {
         try Self.withServerConnectionAndStream { connection, streamChannel in
@@ -447,14 +594,14 @@ struct QUICChannelStreamHandlerTests {
 
     /// `invoke*` wrappers must release their borrow on `swiftNetworkStreamHandle` before the linkage call;
     /// SwiftNetwork's synchronous drain otherwise re-enters `invokeDetach` on a live read borrow and traps.
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("invoke* wrappers release the borrow on swiftNetworkStreamHandle before returning")
     func invokeWrappersReleaseBorrowBeforeReturning() throws {
         try Self.withServerStream { streamChannel in
             // Extract the linkage from the non-mutating send-data wrapper.
-            let linkage: OutboundStreamLinkage
+            let linkage: BaseOutboundStreamLinkage
             switch streamChannel.swiftNetworkStreamHandle.invokeSendStreamData() {
-            case .proceed(let extracted):
+            case .proceed(let extracted, _):
                 linkage = extracted
             case .handleViolation:
                 Issue.record("Pre-condition: handle should have been attached")
@@ -468,6 +615,8 @@ struct QUICChannelStreamHandlerTests {
             switch streamChannel.swiftNetworkStreamHandle.invokeDetach() {
             case .proceed:
                 break
+            case .skipNotAttached:
+                Issue.record("Pre-condition: handle should have been attached")
             case .skipAlreadyDetached:
                 Issue.record("Pre-condition: handle should have been attached")
             }
@@ -478,7 +627,7 @@ struct QUICChannelStreamHandlerTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("an existing stream reports the remote address of the connection's active path")
     func remoteAddressFollowsActivePath() throws {
         try Self.withServerConnectionAndStream { connection, streamChannel in
@@ -490,12 +639,32 @@ struct QUICChannelStreamHandlerTests {
             #expect(streamChannel.remoteAddress == (try SocketAddress(ipAddress: "127.0.0.1", port: 1234)))
 
             connection._forTesting_handlePathValidated(remote: newAddress.toAddressEndpoint())
+            connection._forTesting_handlePathCurrent(remote: newAddress.toAddressEndpoint())
             #expect(streamChannel.remoteAddress == newAddress)
         }
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
+extension QUICChannelStreamHandler {
+    /// Delivers the stack's inbound-data-available event the way the stack does: with the event
+    /// context held, which this fabricates by entering as the handler, and the callouts it queues
+    /// run once it's released.
+    fileprivate func deliverInboundDataAvailableEvent() {
+        self.callouts.enter(as: self) { eventContext in
+            self.handleInboundDataAvailableEvent(for: InstanceIdentifier(), in: &eventContext)
+        }
+    }
+
+    /// Delivers the stack's disconnected event, as ``deliverInboundDataAvailableEvent()`` does.
+    fileprivate func deliverDisconnectedEvent(error: NetworkError?) {
+        self.callouts.enter(as: self) { eventContext in
+            self.handleDisconnectedEvent(error: error, for: InstanceIdentifier(), in: &eventContext)
+        }
+    }
+}
+
+@available(anyAppleOS 27, *)
 extension QUICChannelStreamHandlerTests {
     static func withServerStream(
         streamID: UInt64 = 0,
@@ -572,7 +741,7 @@ extension QUICChannelStreamHandlerTests {
 extension QUICChannelStreamHandlerTests {
     /// A no-op registrar for stream-handler tests, which never exercise connection-ID
     /// association/retirement. Satisfies the `QUICConnectionChannel` init only.
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     private struct NoOpConnectionIDRegistrar: QUICConnectionIDRegistrar {
         func associate(_ newID: NIOQUIC.QUICConnectionID) -> Bool { true }
         func retire(_ connectionID: NIOQUIC.QUICConnectionID) -> Bool { true }
@@ -591,6 +760,8 @@ extension QUICChannelStreamHandlerTests {
             case channelRead(ByteBuffer)
             case channelReadComplete
             case inputClosedEvent
+            case channelActive
+            case errorCaught
             case channelInactive
             case channelUnregistered
         }
@@ -632,9 +803,19 @@ extension QUICChannelStreamHandlerTests {
             context.fireChannelReadComplete()
         }
 
+        func channelActive(context: ChannelHandlerContext) {
+            self.events.append(.channelActive)
+            context.fireChannelActive()
+        }
+
         func channelInactive(context: ChannelHandlerContext) {
             self.events.append(.channelInactive)
             context.fireChannelInactive()
+        }
+
+        func errorCaught(context: ChannelHandlerContext, error: any Error) {
+            self.events.append(.errorCaught)
+            context.fireErrorCaught(error)
         }
 
         func channelUnregistered(context: ChannelHandlerContext) {
@@ -655,6 +836,15 @@ extension QUICChannelStreamHandlerTests {
         func read(context: ChannelHandlerContext) {
             self.events.append(.read)
             context.read()
+        }
+    }
+
+    /// Closes the channel from `channelRead`.
+    private final class CloseOnReadHandler: ChannelInboundHandler {
+        typealias InboundIn = ByteBuffer
+
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            context.close(promise: nil)
         }
     }
 
@@ -685,7 +875,7 @@ extension QUICChannelStreamHandlerTests {
 
 @Suite("NetworkError to QUIC error conversion")
 struct NetworkErrorConversionTests {
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func applicationErrorCodeConverts() throws {
         let error = try #require(NetworkError(quicApplicationError: UInt64(261), reason: "no headers"))
@@ -695,7 +885,7 @@ struct NetworkErrorConversionTests {
         #expect(converted.reason == error.description)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func transportErrorCodeConverts() throws {
         let error = try #require(NetworkError(quicTransportError: UInt64(10), reason: "protocol violation"))
@@ -705,7 +895,7 @@ struct NetworkErrorConversionTests {
         #expect(converted.reason == error.description)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func errorWithoutQUICCodeDoesNotConvert() {
         // The caller keeps such errors as-is; there is no QUIC-level equivalent to convert to.

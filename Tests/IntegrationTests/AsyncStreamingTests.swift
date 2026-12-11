@@ -13,11 +13,12 @@
 //===----------------------------------------------------------------------===//
 
 import NIOCore
+import NIOQUICHelpers
 import XCTest
 
 @testable import NIOQUIC
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class AsyncStreamingTests: XCTestCase {
 
     // MARK: - async-wrapper body transfer

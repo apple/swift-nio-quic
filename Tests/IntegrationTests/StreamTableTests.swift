@@ -19,16 +19,9 @@ import Testing
 
 @testable import NIOQUIC
 
-/// swift-network-evolution 0.4.0 hands a closed stream's flow ID to the next stream, so a late ACK for the
-/// old stream can mark the new stream's data as delivered before it was sent. Fixed on its main branch by
-/// apple/swift-network-evolution#165 (4ed1faa39) during the protocol stack refactor.
-///
-/// TODO: Remove the known issues using this once a release has it.
-private let flowIDReuse: Comment = "Flow ID reuse, fixed by apple/swift-network-evolution#165"
-
 @Suite(.timeLimit(.minutes(5)))
 struct StreamTableTests {
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testHTTP09Requests() async throws {
         let requestCount = 8
@@ -62,7 +55,7 @@ struct StreamTableTests {
         #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testManyHTTP09RequestStreams() async throws {
         let streamCount = 2000
@@ -83,16 +76,14 @@ struct StreamTableTests {
             let visits = await recording.visits(untilClosedStreams: streamCount)
 
             let closed = visits.filter { $0.events.contains(.closed) }
-            withKnownIssue(flowIDReuse, isIntermittent: true) {
-                #expect(Set(closed.map { $0.handle }).count == streamCount)
-                #expect(closed.allSatisfy { $0.bytesReadSoFar == request })
-            }
+            #expect(Set(closed.map { $0.handle }).count == streamCount)
+            #expect(closed.allSatisfy { $0.bytesReadSoFar == request })
         }
 
         #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testHTTP09Streaming() async throws {
         let requestCount = 4
@@ -121,7 +112,7 @@ struct StreamTableTests {
         #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testHTTP09ManyStreamsStreaming() async throws {
         let requestCount = 2000
@@ -144,16 +135,14 @@ struct StreamTableTests {
             let visits = await recording.visits(untilClosedStreams: requestCount)
 
             let responses = visits.filter { $0.events.contains(.closed) }.map { $0.bytesReadSoFar }
-            withKnownIssue(flowIDReuse, isIntermittent: true) {
-                #expect(responses.count == requestCount)
-                #expect(responses.allSatisfy { $0 == expected })
-            }
+            #expect(responses.count == requestCount)
+            #expect(responses.allSatisfy { $0 == expected })
         }
 
         #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testConnectionError() async throws {
         let recording = StreamRecording()
@@ -191,7 +180,7 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testResetStream() async throws {
         let code = QUICApplicationErrorCode(42)!
@@ -219,7 +208,7 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testResetStreamRaceCondition() async throws {
         let recording = StreamRecording()
@@ -247,7 +236,7 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testStopSending() async throws {
         let code = QUICApplicationErrorCode(10)!
@@ -275,7 +264,7 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testClientInitiatedUnidirectionalStreamStopSending() async throws {
         let code = QUICApplicationErrorCode(10)!
@@ -304,7 +293,7 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testServerInitiatedUnidirectionalStreamStopSending() async throws {
         let code = QUICApplicationErrorCode(10)!
@@ -346,7 +335,7 @@ struct StreamTableTests {
         #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testStopSendingOnlyHalfClosesInput() async throws {
         let serverRecording = StreamRecording()
@@ -379,7 +368,7 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testResetStreamOnlyHalfClosesOutput() async throws {
         let recording = StreamRecording()
@@ -419,7 +408,7 @@ struct StreamTableTests {
         #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testReceivedStopSendingHalfClosesOutput() async throws {
         let code = QUICApplicationErrorCode(10)!
@@ -451,7 +440,7 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testShutdownForcefully() async throws {
         final class CountedState {
@@ -497,20 +486,15 @@ struct StreamTableTests {
             let closed = visits.filter { $0.events.contains(.closed) }
             #expect(Set(closed.map { $0.handle }) == Set(opened))
 
-            // Shutting a server down which is already shutting down must not fail.
-            let handle = try await pair.serverChannel.pipeline
-                .handler(type: QUICHandler<EchoConsumer>.self)
-                .map { $0.makeHandle() }
-                .get()
-
-            try await handle.shutdownGracefully(deadline: .now())
-            try await handle.shutdownGracefully(deadline: .now())
+            // Shutting a server down which has already shut down must not fail.
+            try await pair.shutdownServerGracefully(deadline: .now())
+            try await pair.shutdownServerGracefully(deadline: .now())
         }
 
         #expect(counter.load() == 0)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func testCloseInput() async throws {
         /// The server's per-stream state: the request so far, and whether it has responded.
@@ -601,7 +585,7 @@ struct StreamTableTests {
 
     // MARK: - Table specific tests
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func manyConcurrentStreamsKeepTheirOwnState() async throws {
         let streamCount = 2000
@@ -622,15 +606,13 @@ struct StreamTableTests {
             let visits = await recording.visits(untilClosedStreams: streamCount)
 
             let echoed = Set(visits.filter { $0.events.contains(.closed) }.map { $0.bytesReadSoFar })
-            withKnownIssue(flowIDReuse, isIntermittent: true) {
-                #expect(echoed == Set(payloads))
-            }
+            #expect(echoed == Set(payloads))
         }
 
         #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func inboundStreamReachesTheConsumer() async throws {
         let recording = StreamRecording()
@@ -668,7 +650,7 @@ struct StreamTableTests {
         #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func unidirectionalStreamIsSendOnlyAtTheOpener() async throws {
         let clientRecording = StreamRecording()
@@ -700,7 +682,7 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func clientCannotOpenAServerInitiatedStream() async throws {
         try await withConsumerPair(
@@ -721,7 +703,7 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func largePayloadArrives() async throws {
         let recording = StreamRecording()
@@ -744,7 +726,7 @@ struct StreamTableTests {
         #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func closedConnectionCannotOpenStreams() async throws {
         try await withConsumerPair(
@@ -767,7 +749,43 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
+    @Test
+    func forceCloseClosesEveryStream() async throws {
+        let recording = StreamRecording()
+
+        try await withConsumerPair(
+            client: RecordConsumer(recording: recording),
+            server: EchoConsumer()
+        ) { pair in
+            // No FIN, so the stream is still open when the connection is forced closed.
+            let handle = try await pair.openClientStream(writing: ByteBuffer(string: "GET /quic"), fin: false)
+
+            let channel = try #require(pair.clientConnection.channel as? QUICConnectionChannel<RecordConsumer>)
+            try await channel.eventLoop.submit {
+                channel.transportView.forceClose()
+            }.get()
+
+            // Completes once the channel has torn down, which retires the table's anchor.
+            try await channel.closeFuture.get()
+
+            // The stream closed with the connection: its handle no longer resolves, so there is
+            // nothing left to flush.
+            let resolved = try await pair.clientConnection.withStreams { streams -> Bool in
+                try streams.withStream(handle: handle) { stream, _ in
+                    try stream.flush(fin: true)
+                } != nil
+            }.get()
+
+            #expect(resolved == false)
+
+            let visits = await recording.visits(untilClosedStreams: 1)
+            let closed = visits.filter { $0.events.contains(.closed) }
+            #expect(closed.map { $0.handle } == [handle])
+        }
+    }
+
+    @available(anyAppleOS 27, *)
     @Test
     func creditBlockedStreamIsOpenedOnlyOnceItHasAnID() async throws {
         let recording = StreamRecording()
@@ -833,7 +851,7 @@ struct StreamTableTests {
         #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func idleTimeoutClosesEveryStream() async throws {
         let streamCount = 2
@@ -860,7 +878,7 @@ struct StreamTableTests {
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func localConnectionCloseReachesThePeersConsumer() async throws {
         /// Records every visit and reports the one which reads the request.
@@ -916,6 +934,108 @@ struct StreamTableTests {
             #expect(error.code == 20)
             #expect(error.reason == "client says bye")
             #expect(error.isApplication)
+        }
+    }
+
+    // MARK: - Draining
+
+    @available(anyAppleOS 27, *)
+    @Test
+    func streamOpenedFromChannelReadCompleteIsVisitedWithoutAnotherDatagram() async throws {
+        let opened = NIOLockedValueBox(Set<QUICStreamHandle>())
+        let echoed = makePromise(of: Void.self, timeout: .seconds(10))
+        let visitedInTime = makePromise(of: Bool.self, timeout: .seconds(10))
+        let serverConnection = NIOLockedValueBox<QUICStreamConnection<EchoConsumer>?>(nil)
+        let captureConnection: @Sendable (QUICStreamConnection<EchoConsumer>) -> Void = { connection in
+            serverConnection.withLockedValue { $0 = connection }
+        }
+
+        try await withConsumerPair(
+            client: CallbackConsumer(makeState: { ByteBuffer() }) { visit in
+                var visit = visit
+                if visit.events.contains(.opened) {
+                    _ = opened.withLockedValue { $0.insert(visit.handle) }
+                }
+                if visit.events.contains(.readable), case .endOfStream = visit.readAll() {
+                    echoed.succeed()
+                }
+            },
+            server: EchoConsumer(),
+            onServerConnection: captureConnection
+        ) { pair in
+            let connection = pair.clientConnection
+            try await connection.eventLoop.submit {
+                let handler = OpenStreamOnReadComplete(
+                    connection: connection,
+                    opened: opened,
+                    visitedInTime: visitedInTime
+                )
+                try connection.channel.pipeline.syncOperations.addHandler(handler)
+            }.get()
+
+            // Once a request has been echoed the handshake is done, so the server can send a datagram.
+            _ = try await pair.openClientStream(writing: ByteBuffer(string: "GET"), fin: true)
+            try await echoed.futureResult.get()
+
+            // The connection channel only fires channelReadComplete for a read loop which read a datagram.
+            let server = try #require(serverConnection.withLockedValue { $0 })
+            try await server.channel.writeAndFlush(ByteBuffer(string: "ping"))
+
+            let wasVisited = try await visitedInTime.futureResult.get()
+            #expect(wasVisited)
+        }
+    }
+}
+
+// MARK: - Handlers
+
+/// Opens a stream from the first `channelReadComplete` it sees, which comes after the read loop's drain of the
+/// stream table, and reports whether the stream's `.opened` visit happened before the event loop reads again.
+@available(anyAppleOS 27, *)
+private final class OpenStreamOnReadComplete: ChannelInboundHandler {
+    typealias InboundIn = NIOAny
+
+    private let connection: QUICStreamConnection<CallbackConsumer<ByteBuffer>>
+    private let opened: NIOLockedValueBox<Set<QUICStreamHandle>>
+    private let visitedInTime: EventLoopPromise<Bool>
+    private var hasOpened = false
+
+    init(
+        connection: QUICStreamConnection<CallbackConsumer<ByteBuffer>>,
+        opened: NIOLockedValueBox<Set<QUICStreamHandle>>,
+        visitedInTime: EventLoopPromise<Bool>
+    ) {
+        self.connection = connection
+        self.opened = opened
+        self.visitedInTime = visitedInTime
+    }
+
+    func channelReadComplete(context: ChannelHandlerContext) {
+        if !self.hasOpened {
+            self.hasOpened = true
+            self.openStream(context: context)
+        }
+        context.fireChannelReadComplete()
+    }
+
+    private func openStream(context: ChannelHandlerContext) {
+        let handle: QUICStreamHandle?
+        do {
+            handle = try self.connection.assumeIsolated().withStreams { streams in
+                try streams.open(.clientInitiatedBidirectional, state: ByteBuffer())
+            }
+        } catch {
+            self.visitedInTime.fail(error)
+            return
+        }
+
+        // Tasks run in the order they were queued, and before the event loop reads again: a drain which the open
+        // asked for runs before this.
+        let opened = self.opened
+        let visitedInTime = self.visitedInTime
+        context.eventLoop.assumeIsolated().execute {
+            let wasVisited = handle.map { handle in opened.withLockedValue { $0.contains(handle) } } ?? false
+            visitedInTime.succeed(wasVisited)
         }
     }
 }

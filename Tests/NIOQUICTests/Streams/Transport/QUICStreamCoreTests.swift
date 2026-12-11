@@ -15,13 +15,14 @@
 #if DEBUG  // These tests rely on debug only API.
 
 import NIOCore
+import NIOEmbedded
 import NIOQUICHelpers
 @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetwork
 import Testing
 
-@testable import NIOQUIC
+@_spi(Essentials) @_spi(ProtocolProvider) @testable import NIOQUIC
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICStreamCore {
     fileprivate mutating func hold(_ chunks: [String]) {
         var frames = FrameArray()
@@ -39,15 +40,43 @@ extension QUICStreamCore {
 
     fileprivate mutating func expectFlushRefused(fin: Bool) {
         do {
-            try self.flush(fin: fin)
+            try withTestEventContext { eventContext in try self.flush(fin: fin, in: &eventContext) }
             Issue.record("Expected flush to be refused")
         } catch {
             ()  // Refused, as expected.
         }
     }
+
+    /// Reads, acquiring an event context for each pull from the stack.
+    fileprivate mutating func read(
+        minContiguous: Int,
+        _ body: (_ span: borrowing RawSpan) -> Int
+    ) -> QUICStreamReadOutcome {
+        self.read(minContiguous: minContiguous, withEventContext: { pull in withTestEventContext(pull) }, body)
+    }
+
+    fileprivate mutating func close(error: NetworkError?) {
+        withTestEventContext { eventContext in self.close(error: error, in: &eventContext) }
+    }
 }
 
-@available(anyAppleOS 26, *)
+/// Runs `body` with an event context, entering the stack as an anchor on a fresh event-loop-backed
+/// context. These cores never attach, so nothing reaches the stack through it.
+@available(anyAppleOS 27, *)
+private func withTestEventContext<R, E: Error>(
+    _ body: (inout NetworkContext.EventContext) throws(E) -> R
+) throws(E) -> R {
+    let callouts = QUICCallouts()
+    let context = NetworkContext(
+        identifier: "QUICStreamCoreTests",
+        externalScheduler: EventLoopBackedScheduler(eventLoop: EmbeddedEventLoop(), callouts: callouts)
+    )
+    let anchor = EventContextAnchor(context: context)
+    defer { anchor.retire(through: callouts) }
+    return try callouts.enter(as: anchor, body)
+}
+
+@available(anyAppleOS 27, *)
 extension RawSpan {
     fileprivate var utf8String: String {
         self.withUnsafeBytes { String(decoding: $0, as: UTF8.self) }
@@ -57,7 +86,7 @@ extension RawSpan {
 @Suite
 struct QUICStreamCoreTests {
     @Test
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     func partialReadResumesAtOffset() {
         var core = QUICStreamCore(id: nil)
         core.hold(["abcdef"])
@@ -75,7 +104,7 @@ struct QUICStreamCoreTests {
     }
 
     @Test
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     func declinedBytesAreHeldForTheNextRead() {
         var core = QUICStreamCore(id: nil)
         core.hold(["ab", "cd", "ef"])
@@ -106,7 +135,7 @@ struct QUICStreamCoreTests {
     }
 
     @Test
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     func coalescesAcrossFrames() {
         var core = QUICStreamCore(id: nil)
         core.hold(["ab", "cd", "ef"])
@@ -134,7 +163,7 @@ struct QUICStreamCoreTests {
     }
 
     @Test
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     func readWithNothingHeld() {
         var core = QUICStreamCore(id: nil)
 
@@ -149,7 +178,7 @@ struct QUICStreamCoreTests {
     }
 
     @Test
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     func closeFinalizesHeldFrames() {
         var core = QUICStreamCore(id: nil)
         core.hold(["ab", "cd"])
@@ -160,7 +189,7 @@ struct QUICStreamCoreTests {
     }
 
     @Test(arguments: [true, false])
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     func flushOnStreamWIthoutIDIsRefused(fin: Bool) {
         var core = QUICStreamCore(id: nil)
         core.write(ByteBuffer(string: "hello"))

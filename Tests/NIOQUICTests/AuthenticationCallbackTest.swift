@@ -14,6 +14,7 @@
 
 import Crypto
 import Foundation
+import SwiftASN1
 import SwiftTLS
 import Testing
 import X509
@@ -22,7 +23,7 @@ import X509
 
 struct AuthenticationCallbackTest {
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("Verify extended key usage allows server auth")
     func callbackCreationChecksExtendedKeyUsageIfAvailable() throws {
         let (rootCert, rootKey) = try makeCertificate(commonName: "test-root")
@@ -72,9 +73,21 @@ struct AuthenticationCallbackTest {
         #expect(throws: Never.self) {
             _ = try Authenticator(certificates: [leafCertClientAuthAny], privateKey: leafKeyClientAuthAny)
         }
+
+        // extended key usage: client auth twice, which swift-certificates refuses to decode
+        let (leafCertDuplicateClientAuth, leafKeyDuplicateClientAuth) = try makeCertificate(
+            commonName: "test-leaf",
+            issuer: (intermediateCert, intermediateKey),
+            canSign: false,
+            extendedKeyUsages: [.clientAuth, .clientAuth]
+        )
+        let error = try #require(throws: CertificateError.self) {
+            _ = try Authenticator(certificates: [leafCertDuplicateClientAuth], privateKey: leafKeyDuplicateClientAuth)
+        }
+        #expect(error.code == .duplicateOID)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test("Test externally generated certificates")
     func callbackCreationWithExternallyGeneratedCertificates() throws {
         let certStr1 = """

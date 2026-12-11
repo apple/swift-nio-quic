@@ -22,17 +22,23 @@ import Testing
 @testable import NIOQUIC
 
 struct QUICConnectionPathTests {
-    @available(anyAppleOS 26, *)
-    private func makePath(
+    /// Runs `body` with a new path.
+    ///
+    /// The path registers as it's created. Nothing above it releases it, as a QUIC instance would,
+    /// so this unregisters it afterwards: its event manager traps on deinit otherwise.
+    @available(anyAppleOS 27, *)
+    private func withPath(
         isValidated: Bool = false,
-        remoteAddress: SocketAddress = try! SocketAddress(ipAddress: "127.0.0.1", port: 9000)
-    ) -> QUICConnectionPath<QUICStreamChannels> {
+        remoteAddress: SocketAddress = try! SocketAddress(ipAddress: "127.0.0.1", port: 9000),
+        _ body: (QUICConnectionPath<QUICStreamChannels>) throws -> Void
+    ) rethrows {
         let eventLoop = EmbeddedEventLoop()
+        let callouts = QUICCallouts()
         let context = NetworkContext(
             identifier: "test-context",
-            externalScheduler: EventLoopBackedScheduler(eventLoop: eventLoop)
+            externalScheduler: EventLoopBackedScheduler(eventLoop: eventLoop, callouts: callouts)
         )
-        return QUICConnectionPath(
+        let path = QUICConnectionPath<QUICStreamChannels>(
             role: .server,
             remoteAddress: remoteAddress,
             context: context,
@@ -42,70 +48,79 @@ struct QUICConnectionPathTests {
             bufferPoolCapacity: 8,
             logger: Logger(label: "test")
         )
+        defer {
+            callouts.enter(as: path) { eventContext in
+                path.teardown(in: &eventContext)
+            }
+        }
+        try body(path)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func freshPathHasNoQueuedData() {
-        let path = self.makePath()
-        #expect(!path.hasQueuedInboundPackets)
-        #expect(!path.hasQueuedOutboundData)
+        self.withPath { path in
+            #expect(!path.hasQueuedInboundPackets)
+            #expect(!path.hasQueuedOutboundData)
+        }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func enqueueInboundPacketTracksQueue() {
-        let path = self.makePath()
-        path.enqueueInboundPacket(ByteBuffer(repeating: 0xAA, count: 100))
-        #expect(path.hasQueuedInboundPackets)
+        self.withPath { path in
+            path.enqueueInboundPacket(ByteBuffer(repeating: 0xAA, count: 100))
+            #expect(path.hasQueuedInboundPackets)
+        }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func drainInboundFramesEmptiesQueue() {
-        let path = self.makePath()
-        path.enqueueInboundPacket(ByteBuffer(repeating: 0xAA, count: 50))
-        var drained = path.drainInboundFrames(maximumDatagramCount: 10)
-        if drained == nil {
-            Issue.record("Expected non-nil drained frames")
-        } else {
-            drained!.finalizeAllFramesAsFailed()
+        self.withPath { path in
+            path.enqueueInboundPacket(ByteBuffer(repeating: 0xAA, count: 50))
+            var drained = path.drainInboundFrames(maximumDatagramCount: 10)
+            if drained == nil {
+                Issue.record("Expected non-nil drained frames")
+            } else {
+                drained!.finalizeAllFramesAsFailed()
+            }
+            #expect(!path.hasQueuedInboundPackets)
         }
-        #expect(!path.hasQueuedInboundPackets)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func drainInboundFramesReturnsNilWhenEmpty() {
-        let path = self.makePath()
-        let result = path.drainInboundFrames(maximumDatagramCount: 10)
-        if result != nil {
-            Issue.record("Expected nil when draining empty queue")
+        self.withPath { path in
+            let result = path.drainInboundFrames(maximumDatagramCount: 10)
+            if result != nil {
+                Issue.record("Expected nil when draining empty queue")
+            }
         }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func idlePathDropsOutboundDatagrams() throws {
-        let path = self.makePath()
-
-        if let datagrams = try path.getDatagramsToSend(.init(), maximumDatagramCount: 2, minimumDatagramSize: 100) {
-            try path.sendDatagrams(.init(), datagrams: datagrams)
+        try self.withPath { path in
+            try path.sendDatagramsFromStack(maximumDatagramCount: 2, minimumDatagramSize: 100)
+            #expect(!path.hasQueuedOutboundData)
         }
-        #expect(!path.hasQueuedOutboundData)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func detachedPathDropsInboundPackets() {
-        let path = self.makePath()
-        path.detach()
+        self.withPath { path in
+            path.detach()
 
-        path.enqueueInboundPacket(ByteBuffer(repeating: 0xAA, count: 50))
-        #expect(!path.hasQueuedInboundPackets)
+            path.enqueueInboundPacket(ByteBuffer(repeating: 0xAA, count: 50))
+            #expect(!path.hasQueuedInboundPackets)
+        }
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func unconnectedServerDropsPacketsFromNewAddresses() throws {
         let connection = try self.makeConnection(role: .server, isConnected: false)
@@ -115,7 +130,7 @@ struct QUICConnectionPathTests {
         #expect(connection._forTesting_getOtherPaths().isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func clientDropsPacketsFromNewAddresses() throws {
         let connection = try self.makeConnection(role: .client)
@@ -124,7 +139,7 @@ struct QUICConnectionPathTests {
         #expect(connection._forTesting_getOtherPaths().isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func clientMatchesIPv4MappedAddressToItsPath() throws {
         let connection = try self.makeConnection(
@@ -143,7 +158,7 @@ struct QUICConnectionPathTests {
         #expect(connection.receivePacket(AddressedEnvelope(remoteAddress: otherPort, data: Self.payload)) == 0)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func serverSetsUpPathForNewAddress() throws {
         let connection = try self.makeConnection(role: .server)
@@ -154,7 +169,7 @@ struct QUICConnectionPathTests {
         #expect(connection._forTesting_getOtherPaths()[0].hasQueuedInboundPackets)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func addressesDifferingOnlyInIPv6FlowInfoShareAPath() throws {
         let connection = try self.makeConnection(role: .server)
@@ -167,7 +182,7 @@ struct QUICConnectionPathTests {
         #expect(connection._forTesting_getOtherPaths().first === path)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func newPathIsNotPromotedBeforeValidation() throws {
         let connection = try self.makeConnection(role: .server)
@@ -179,22 +194,43 @@ struct QUICConnectionPathTests {
         #expect(connection._forTesting_getOtherPaths().map(\.remoteAddress) == [Self.newAddress])
     }
 
-    @available(anyAppleOS 26, *)
-    @Test
-    func pathValidatedPromotesPath() throws {
+    @available(anyAppleOS 27, *)
+    @Test func pathValidatedKeepsActivePath() throws {
         let connection = try self.makeConnection(role: .server)
         connection.receivePacket(AddressedEnvelope(remoteAddress: Self.newAddress, data: Self.payload))
-        try #require(connection._forTesting_getActivePath().remoteAddress == Self.pathAddress)
+
+        // The peer may only have probed the path, without migrating to it (RFC 9000, Section 9.1).
+        connection._forTesting_handlePathValidated(remote: Self.newAddress.toAddressEndpoint())
+        #expect(connection._forTesting_getActivePath().remoteAddress == Self.pathAddress)
+        #expect(connection._forTesting_getOtherPaths().map(\.remoteAddress) == [Self.newAddress])
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func pathCurrentPromotesPath() throws {
+        let connection = try self.makeConnection(role: .server)
+        connection.receivePacket(AddressedEnvelope(remoteAddress: Self.newAddress, data: Self.payload))
 
         connection._forTesting_handlePathValidated(remote: Self.newAddress.toAddressEndpoint())
+        connection._forTesting_handlePathCurrent(remote: Self.newAddress.toAddressEndpoint())
         #expect(connection._forTesting_getActivePath().remoteAddress == Self.newAddress)
-        #expect(connection._forTesting_getActivePath().isValidated)
+        #expect(connection.remoteAddress.value == Self.newAddress)
         #expect(connection._forTesting_getOtherPaths().map(\.remoteAddress) == [Self.pathAddress])
     }
 
-    @available(anyAppleOS 26, *)
-    @Test
-    func pathValidatedPromotesIPv4MappedPath() throws {
+    @available(anyAppleOS 27, *)
+    @Test func pathCurrentPromotesUnvalidatedPath() throws {
+        let connection = try self.makeConnection(role: .server)
+        connection.receivePacket(AddressedEnvelope(remoteAddress: Self.newAddress, data: Self.payload))
+
+        // A server moves to the path of the peer's non-probing packets before validating it (RFC 9000, Section 9.3).
+        connection._forTesting_handlePathCurrent(remote: Self.newAddress.toAddressEndpoint())
+        #expect(connection._forTesting_getActivePath().remoteAddress == Self.newAddress)
+        #expect(!connection._forTesting_getActivePath().isValidated)
+        #expect(connection._forTesting_getOtherPaths().map(\.remoteAddress) == [Self.pathAddress])
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func pathCurrentPromotesIPv4MappedPath() throws {
         // The IPv4-mapped addresses a dual-stack socket reports for an IPv4 peer.
         let pathAddress = try SocketAddress(ipAddress: "::ffff:192.0.2.1", port: 443)
         let newAddress = try SocketAddress(ipAddress: "::ffff:192.0.2.1", port: 444)
@@ -204,48 +240,57 @@ struct QUICConnectionPathTests {
 
         // SwiftNetwork names the path by the `Endpoint` it was attached with.
         connection._forTesting_handlePathValidated(remote: newAddress.toAddressEndpoint())
+        connection._forTesting_handlePathCurrent(remote: newAddress.toAddressEndpoint())
         #expect(connection._forTesting_getActivePath().remoteAddress == newAddress)
-        #expect(connection._forTesting_getActivePath().isValidated)
     }
 
-    @available(anyAppleOS 26, *)
-    @Test
-    func pathUnreachableRemovesPath() throws {
+    @available(anyAppleOS 27, *)
+    @Test func newAddressAtThePathLimitReplacesTheOldestUnvalidatedPath() throws {
         let connection = try self.makeConnection(role: .server)
-        connection.receivePacket(AddressedEnvelope(remoteAddress: Self.newAddress, data: Self.payload))
-        try #require(connection._forTesting_getOtherPaths().count == 1)
-        var removedPath = connection._forTesting_getOtherPaths()[0]
+        // With the first path, 19 more fill the connection up. The oldest of them is validated.
+        let addresses = try (9001...9019).map { try SocketAddress(ipAddress: "127.0.0.1", port: $0) }
+        for address in addresses {
+            connection.receivePacket(AddressedEnvelope(remoteAddress: address, data: Self.payload))
+        }
+        connection._forTesting_handlePathValidated(remote: addresses[0].toAddressEndpoint())
+        try #require(self.trackedPaths(connection).count == 20)
+        let replacedPath = try #require(self.trackedPaths(connection).first { $0.remoteAddress == addresses[1] })
 
-        connection._forTesting_handlePathUnreachable(remote: Self.newAddress.toAddressEndpoint())
-        #expect(connection._forTesting_getOtherPaths().isEmpty)
-        #expect(connection._forTesting_getActivePath().remoteAddress == Self.pathAddress)
-        #expect(!removedPath.hasQueuedInboundPackets)
-        // SwiftNetwork keeps unreachable paths until it is told to drop them.
-        #expect(connection._forTesting_getSwiftNetworkPathCount() == 1)
-        // Nothing holds on to the removed path anymore, neither the connection nor SwiftNetwork.
-        let isReleased = isKnownUniquelyReferenced(&removedPath)
-        #expect(isReleased)
-    }
-
-    @available(anyAppleOS 26, *)
-    @Test
-    func newAddressReplacesUnvalidatedPath() throws {
-        let connection = try self.makeConnection(role: .server)
-        let replacedAddress = try SocketAddress(ipAddress: "127.0.0.1", port: 9002)
-        connection.receivePacket(AddressedEnvelope(remoteAddress: replacedAddress, data: Self.payload))
-        var replacedPath = try #require(self.trackedPaths(connection).first { $0.remoteAddress == replacedAddress })
-
-        connection.receivePacket(AddressedEnvelope(remoteAddress: Self.newAddress, data: Self.payload))
-        #expect(Set(self.trackedPaths(connection).map(\.remoteAddress)) == [Self.pathAddress, Self.newAddress])
-        #expect(connection._forTesting_getSwiftNetworkPathCount() == 2)
+        let newAddress = try SocketAddress(ipAddress: "127.0.0.1", port: 9020)
+        connection.receivePacket(AddressedEnvelope(remoteAddress: newAddress, data: Self.payload))
+        let trackedAddresses = self.trackedPaths(connection).map(\.remoteAddress)
+        #expect(trackedAddresses.count == 20)
+        #expect(trackedAddresses.contains(newAddress))
+        #expect(trackedAddresses.contains(addresses[0]))
+        #expect(!trackedAddresses.contains(addresses[1]))
         replacedPath.enqueueInboundPacket(Self.payload)
         #expect(!replacedPath.hasQueuedInboundPackets)
-        // Nothing holds on to the replaced path anymore, neither the connection nor SwiftNetwork.
-        let isReleased = isKnownUniquelyReferenced(&replacedPath)
-        #expect(isReleased)
+        // SwiftNetwork is told about the replaced path, but only tears it down once the handshake is confirmed,
+        // which it never is here. So SwiftNetwork still holds on to the path.
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
+    @Test func newAddressAtThePathLimitReplacesTheOldestValidatedPathIfAllAreValidated() throws {
+        let connection = try self.makeConnection(role: .server)
+        // With the first path, 19 more fill the connection up, all of them validated.
+        let addresses = try (9001...9019).map { try SocketAddress(ipAddress: "127.0.0.1", port: $0) }
+        for address in addresses {
+            connection.receivePacket(AddressedEnvelope(remoteAddress: address, data: Self.payload))
+            connection._forTesting_handlePathValidated(remote: address.toAddressEndpoint())
+        }
+        try #require(self.trackedPaths(connection).count == 20)
+
+        let newAddress = try SocketAddress(ipAddress: "127.0.0.1", port: 9020)
+        connection.receivePacket(AddressedEnvelope(remoteAddress: newAddress, data: Self.payload))
+        let trackedAddresses = self.trackedPaths(connection).map(\.remoteAddress)
+        #expect(trackedAddresses.count == 20)
+        #expect(trackedAddresses.contains(newAddress))
+        #expect(!trackedAddresses.contains(addresses[0]))
+        // The active path is never dropped.
+        #expect(connection._forTesting_getActivePath().remoteAddress == Self.pathAddress)
+    }
+
+    @available(anyAppleOS 27, *)
     @Test
     func closingTheConnectionReleasesItsPaths() throws {
         var firstPath: QUICConnectionPath<QUICStreamChannels>
@@ -265,68 +310,7 @@ struct QUICConnectionPathTests {
         #expect(isNewPathReleased)
     }
 
-    @available(anyAppleOS 26, *)
-    @Test
-    func newAddressKeepsValidatedPaths() throws {
-        let connection = try self.makeConnection(role: .server)
-        let validatedAddress = try SocketAddress(ipAddress: "127.0.0.1", port: 9002)
-        connection.receivePacket(AddressedEnvelope(remoteAddress: validatedAddress, data: Self.payload))
-        connection._forTesting_handlePathValidated(remote: validatedAddress.toAddressEndpoint())
-
-        connection.receivePacket(AddressedEnvelope(remoteAddress: Self.newAddress, data: Self.payload))
-        #expect(
-            Set(self.trackedPaths(connection).map(\.remoteAddress))
-                == [Self.pathAddress, validatedAddress, Self.newAddress]
-        )
-    }
-
-    @available(anyAppleOS 26, *)
-    @Test
-    func removingActivePathPromotesNewestValidatedPath() throws {
-        let connection = try self.makeConnection(role: .server)
-        let validated = try SocketAddress(ipAddress: "127.0.0.1", port: 9001)
-        let unvalidated = try SocketAddress(ipAddress: "127.0.0.1", port: 9002)
-        let active = try SocketAddress(ipAddress: "127.0.0.1", port: 9003)
-        // Validating a path promotes it, so the path validated last ends up active.
-        for address in [validated, active] {
-            connection.receivePacket(AddressedEnvelope(remoteAddress: address, data: Self.payload))
-            connection._forTesting_handlePathValidated(remote: address.toAddressEndpoint())
-        }
-        connection.receivePacket(AddressedEnvelope(remoteAddress: unvalidated, data: Self.payload))
-        try #require(connection._forTesting_getActivePath().remoteAddress == active)
-        try #require(
-            connection._forTesting_getOtherPaths().map(\.remoteAddress) == [Self.pathAddress, validated, unvalidated]
-        )
-
-        connection._forTesting_handlePathUnreachable(remote: active.toAddressEndpoint())
-        #expect(connection._forTesting_getActivePath().remoteAddress == validated)
-        #expect(connection._forTesting_getOtherPaths().map(\.remoteAddress) == [Self.pathAddress, unvalidated])
-    }
-
-    @available(anyAppleOS 26, *)
-    @Test
-    func removingActivePathKeepsItWithoutValidatedReplacement() throws {
-        let connection = try self.makeConnection(role: .server)
-        connection.receivePacket(AddressedEnvelope(remoteAddress: Self.newAddress, data: Self.payload))
-
-        connection._forTesting_handlePathUnreachable(remote: Self.pathAddress.toAddressEndpoint())
-        #expect(connection._forTesting_getActivePath().remoteAddress == Self.pathAddress)
-        #expect(connection._forTesting_getOtherPaths().map(\.remoteAddress) == [Self.newAddress])
-    }
-
-    @available(anyAppleOS 26, *)
-    @Test
-    func lastPathSurvivesPathUnreachable() throws {
-        let connection = try self.makeConnection(role: .server)
-
-        connection._forTesting_handlePathUnreachable(remote: Self.pathAddress.toAddressEndpoint())
-        #expect(connection._forTesting_getActivePath().remoteAddress == Self.pathAddress)
-        #expect(connection._forTesting_getSwiftNetworkPathCount() == 1)
-        connection.receivePacket(AddressedEnvelope(remoteAddress: Self.pathAddress, data: Self.payload))
-        #expect(connection._forTesting_getActivePath().hasQueuedInboundPackets)
-    }
-
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func swiftNetworkDetachingRemovesOnlyNonActivePaths() throws {
         let connection = try self.makeConnection(role: .server)
@@ -334,26 +318,24 @@ struct QUICConnectionPathTests {
         try #require(connection._forTesting_getOtherPaths().count == 1)
 
         // The active path keeps flushing its last packets.
-        try connection._forTesting_getActivePath().detach(.init())
+        try connection._forTesting_getActivePath().detachFromStack()
         try #require(connection._forTesting_getOtherPaths().count == 1)
         #expect(connection._forTesting_getActivePath().remoteAddress == Self.pathAddress)
 
-        try connection._forTesting_getOtherPaths()[0].detach(.init())
+        try connection._forTesting_getOtherPaths()[0].detachFromStack()
         #expect(connection._forTesting_getOtherPaths().isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func swiftNetworkDetachingFlushesQueuedPacketsBeforeRemovingPath() throws {
         let connection = try self.makeConnection(role: .server)
         connection.receivePacket(AddressedEnvelope(remoteAddress: Self.newAddress, data: Self.payload))
         let path = try #require(connection._forTesting_getOtherPaths().first)
         // The last packet SwiftNetwork sends on the path, e.g. a CONNECTION_CLOSE.
-        if let datagrams = try path.getDatagramsToSend(.init(), maximumDatagramCount: 1, minimumDatagramSize: 100) {
-            try path.sendDatagrams(.init(), datagrams: datagrams)
-        }
+        try path.sendDatagramsFromStack(maximumDatagramCount: 1, minimumDatagramSize: 100)
 
-        try path.detach(.init())
+        try path.detachFromStack()
         #expect(connection._forTesting_getOtherPaths().map(\.remoteAddress) == [Self.newAddress])
 
         let transport = RecordingTransport()
@@ -362,7 +344,7 @@ struct QUICConnectionPathTests {
         #expect(connection._forTesting_getOtherPaths().isEmpty)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func receivePacketsCompleteFeedsEveryPath() throws {
         let connection = try self.makeConnection(role: .server)
@@ -377,16 +359,14 @@ struct QUICConnectionPathTests {
         #expect(!connection._forTesting_getOtherPaths()[0].hasQueuedInboundPackets)
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func drainPacketsToSendDrainsEveryPathActiveFirst() throws {
         let connection = try self.makeConnection(role: .server)
         connection.receivePacket(AddressedEnvelope(remoteAddress: Self.newAddress, data: Self.payload))
         try #require(connection._forTesting_getOtherPaths().count == 1)
         for path in [connection._forTesting_getOtherPaths()[0], connection._forTesting_getActivePath()] {
-            if let datagrams = try path.getDatagramsToSend(.init(), maximumDatagramCount: 1, minimumDatagramSize: 100) {
-                try path.sendDatagrams(.init(), datagrams: datagrams)
-            }
+            try path.sendDatagramsFromStack(maximumDatagramCount: 1, minimumDatagramSize: 100)
         }
 
         let transport = RecordingTransport()
@@ -394,7 +374,7 @@ struct QUICConnectionPathTests {
         #expect(self.writtenAddresses(transport) == [Self.pathAddress, Self.newAddress])
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test
     func connectionRemembersOnlyTheMostRecentRetiredConnectionIDs() throws {
         let connection = try self.makeConnection(role: .server)
@@ -409,7 +389,7 @@ struct QUICConnectionPathTests {
     }
 
     /// Every path `connection` tracks, the active one first.
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     private func trackedPaths(
         _ connection: SwiftNetworkQUICConnection<QUICStreamChannels>
     ) -> [QUICConnectionPath<QUICStreamChannels>] {
@@ -443,7 +423,7 @@ struct QUICConnectionPathTests {
     }
 
     /// A connection whose only path leads to `pathAddress`.
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     private func makeConnection(
         role: Role,
         isConnected: Bool = true,
@@ -492,5 +472,30 @@ struct QUICConnectionPathTests {
             connection._forTesting_markConnected()
         }
         return connection
+    }
+}
+
+@available(anyAppleOS 27, *)
+extension QUICConnectionPath where Consumer: ~Copyable {
+    /// Gets datagrams to send and sends them back, the way the stack does: with the event context
+    /// held, which this fabricates by entering as the path.
+    fileprivate func sendDatagramsFromStack(maximumDatagramCount: Int, minimumDatagramSize: Int) throws {
+        try self.fromExternal { eventContext throws(NetworkError) in
+            if let datagrams = try self.getDatagramsToSend(
+                maximumDatagramCount: maximumDatagramCount,
+                minimumDatagramSize: minimumDatagramSize,
+                for: InstanceIdentifier(),
+                in: &eventContext
+            ) {
+                try self.sendDatagrams(datagrams, from: InstanceIdentifier(), in: &eventContext)
+            }
+        }
+    }
+
+    /// Detaches the path the way the stack does, with the event context held.
+    fileprivate func detachFromStack() throws {
+        try self.fromExternal { eventContext throws(NetworkError) in
+            try self.detach(for: InstanceIdentifier(), in: &eventContext)
+        }
     }
 }

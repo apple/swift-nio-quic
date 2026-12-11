@@ -12,7 +12,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-import Atomics
 import Foundation
 import Logging
 import NIOConcurrencyHelpers
@@ -25,7 +24,7 @@ import XCTest
 @testable import NIOQUIC
 
 /// Waits for incoming requests, ensure they match GET /foo, then responds with success. Refuses to do this more than once
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class TestServerHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -61,7 +60,7 @@ final class TestServerHandler: ChannelInboundHandler {
 }
 
 /// Waits for the channel to be active, sends a request, awaits the response and asserts that it is as expected. Then closes the channel.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class TestClientHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -125,7 +124,7 @@ final class TestClientHandler: ChannelInboundHandler {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class ConnectionIDSideChannel: Sendable {
     let connectionID: Mutex<QUICConnectionID?>
 
@@ -142,7 +141,7 @@ final class ConnectionIDSideChannel: Sendable {
 /// install this handler on the connection channel rather than on a stream. The closures run
 /// on the connection channel's event loop and receive the `ChannelHandlerContext` so they can
 /// fire follow-up connection ID request events on the same channel.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class ConnectionIDEventForwarder: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -171,7 +170,7 @@ final class ConnectionIDEventForwarder: ChannelInboundHandler {
 }
 
 /// Waits for incoming "GET /foo" requests and answer them. Shuts down when receiving "GET /bye".
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class TestConnectionIDCycleServerHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -240,7 +239,7 @@ final class TestConnectionIDCycleServerHandler: ChannelInboundHandler {
 /// Shared state for the connection ID cycle test. Holds the connection ID the client
 /// announces and whether its retirement has been observed. Written by the connection-channel
 /// ``ConnectionIDEventForwarder`` and read by the stream handler.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class ConnectionIDCycleDriver: Sendable {
     let connectionIDForRoundtrip: QUICConnectionID
     private let done: NIOLockedValueBox<Bool>
@@ -269,7 +268,7 @@ final class ConnectionIDCycleDriver: Sendable {
 /// 2. The connection-channel forwarder observes its association and puts it in the side channel.
 /// 3. The server requests its retirement.
 /// 4. The connection-channel forwarder observes the retirement and marks the driver done.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class TestConnectionIDCycleClientHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -351,7 +350,7 @@ final class TestConnectionIDCycleClientHandler: ChannelInboundHandler {
 }
 
 /// Server handler for the protocol violation test. Just responds to requests.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class TestProtocolViolationServerHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -380,7 +379,7 @@ final class TestProtocolViolationServerHandler: ChannelInboundHandler {
 /// `handleAssociateConnectionID` runs on the client side (it's triggered by the local
 /// SwiftNetwork creating the SCID), so it finds the ID in `retiredSCIDs` and triggers
 /// the protocol violation close.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class TestProtocolViolationClientHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -455,7 +454,7 @@ final class TestProtocolViolationClientHandler: ChannelInboundHandler {
 
 /// Server handler for the buffered connection ID deletion test. Responds to requests
 /// and shuts down on "GET /bye".
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class TestBufferedDeletionServerHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -499,7 +498,7 @@ final class TestBufferedDeletionServerHandler: ChannelInboundHandler {
 /// roundtrips) and the connection-channel ``ConnectionIDEventForwarder`` (which reacts to CID
 /// association/retirement events). The lock decides the transition; the caller performs the side
 /// effect on the appropriate channel.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class BufferedDeletionDriver: Sendable {
     let scidA: QUICConnectionID
     let scidB: QUICConnectionID
@@ -555,7 +554,7 @@ final class BufferedDeletionDriver: Sendable {
 /// 1. Normal retirements fire `QUICSCIDRetiredEvent` immediately
 /// 2. Retiring the last SCID is buffered (no event fired)
 /// 3. Associating a new SCID triggers the deferred `QUICSCIDRetiredEvent`
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class TestBufferedDeletionClientHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -653,7 +652,7 @@ final class TestBufferedDeletionClientHandler: ChannelInboundHandler {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class ErrorCatchingHandler: ChannelInboundHandler, Sendable {
     typealias InboundIn = Never
     typealias OutboundIn = Never
@@ -684,7 +683,7 @@ final class ErrorCatchingHandler: ChannelInboundHandler, Sendable {
 }
 
 /// Captures a `QUICStopSendingEvent` delivered as a user inbound event and succeeds a promise.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class StopSendingEventHandler: ChannelInboundHandler, Sendable {
     typealias InboundIn = ByteBuffer
 
@@ -703,7 +702,7 @@ final class StopSendingEventHandler: ChannelInboundHandler, Sendable {
 }
 
 /// Collects all read data into a shared buffer and succeeds a promise when data arrives.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class ReadCollectorHandler: ChannelInboundHandler, Sendable {
     typealias InboundIn = ByteBuffer
 
@@ -730,7 +729,7 @@ final class ReadCollectorHandler: ChannelInboundHandler, Sendable {
 }
 
 /// Handler to track when connection becomes active
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class ConnectionActiveHandler: ChannelInboundHandler {
     typealias InboundIn = Never
     let activePromise: EventLoopPromise<Void>
@@ -745,8 +744,29 @@ final class ConnectionActiveHandler: ChannelInboundHandler {
     }
 }
 
+/// Opens a stream from `channelInactive`, and completes `streamOpened` with the outcome.
+@available(anyAppleOS 27, *)
+final class StreamOpeningInactiveHandler: ChannelInboundHandler {
+    typealias InboundIn = Never
+
+    private let streamCreator: NIOQUIC.QUICStreamCreator
+    private let streamOpened: EventLoopPromise<any Channel>
+
+    init(streamCreator: NIOQUIC.QUICStreamCreator, streamOpened: EventLoopPromise<any Channel>) {
+        self.streamCreator = streamCreator
+        self.streamOpened = streamOpened
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.streamCreator.assumeIsolated().createBidirectionalStream { parameters in
+            parameters.channel.eventLoop.makeSucceededFuture(parameters.channel)
+        }.cascade(to: self.streamOpened)
+        context.fireChannelInactive()
+    }
+}
+
 /// Waits for incoming requests, ensure they match GET /foo, then responds with success. Refuses to do this more than once
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class StreamingServerHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -804,7 +824,7 @@ final class StreamingServerHandler: ChannelInboundHandler {
 }
 
 /// Waits for the channel to be active, sends a request, awaits the response and asserts that it is as expected. Then closes the channel.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class StreamingClientHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias InboundOut = ByteBuffer
@@ -869,7 +889,7 @@ final class StreamingClientHandler: ChannelInboundHandler {
 }
 
 // These integration tests use the nio interfaces rather than async ones
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class SyncIntegrationTests: XCTestCase {
 
     func getChannelLoggers() -> (serverLogger: Logger, clientLogger: Logger) {
@@ -1998,6 +2018,65 @@ final class SyncIntegrationTests: XCTestCase {
         try await serverChannel.close()
     }
 
+    /// The connection channel's `channelInactive` runs once the connection is torn down, so a stream
+    /// opened from it fails rather than attaching to a QUIC instance that may be released.
+    func testStreamOpenedFromChannelInactiveFails() async throws {
+        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
+        let loggers = getChannelLoggers()
+        let host = "127.0.0.1"
+
+        let serverChannel = try await createServerChannel(
+            eventLoopGroup: eventLoopGroup,
+            host: host,
+            port: 0,
+            logger: loggers.serverLogger,
+            inboundConnectionInitializer: { connectionChannel, _ in
+                connectionChannel.eventLoop.makeSucceededVoidFuture()
+            },
+            noMoreConnections: {}
+        ).get()
+        let serverPort = serverChannel.localAddress!.port!
+
+        let clientChannel = try await createClientChannel(
+            eventLoopGroup: eventLoopGroup,
+            host: host,
+            port: 0,
+            logger: loggers.clientLogger
+        ).get()
+
+        let streamOpened = clientChannel.eventLoop.makePromise(of: (any Channel).self)
+        let (clientConnectionChannel, _) = try await clientChannel.pipeline.handler(
+            type: QUICHandler<QUICStreamChannels>.self
+        )
+        .flatMap { quicHandler in
+            quicHandler.createOutboundConnection(
+                serverName: "\(host):\(serverPort)",
+                remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                connectionInitializer: { connectionChannel, streamCreator in
+                    connectionChannel.eventLoop.makeCompletedFuture {
+                        try connectionChannel.pipeline.syncOperations.addHandler(
+                            StreamOpeningInactiveHandler(streamCreator: streamCreator, streamOpened: streamOpened)
+                        )
+                    }
+                },
+                inboundStreamInitializer: { streamChannel in
+                    streamChannel.eventLoop.makeSucceededVoidFuture()
+                }
+            )
+        }.get()
+
+        try await clientConnectionChannel.close()
+
+        do {
+            _ = try await streamOpened.futureResult.get()
+            XCTFail("A stream opened from channelInactive opened")
+        } catch {
+            XCTAssertEqual(error as? ChannelError, .ioOnClosedChannel)
+        }
+
+        try await serverChannel.close()
+    }
+
     /// Tests the `scidPendingDeletion` buffering mechanism: when the peer retires the last
     /// active SCID, the retirement is deferred until a new SCID is associated.
     #if DEBUG  // Test only runs in Debug builds
@@ -2209,8 +2288,11 @@ final class SyncIntegrationTests: XCTestCase {
         try await clientConnectionChannel.close()
     }
 
-    /// Tests that application-initiated `resetStream()` only half-closes the stream,
-    /// closing the output side. The input side should remain open for reads.
+    /// Tests that application-initiated `resetStream()` only half-closes the stream, closing the output side:
+    /// the channel stays active, and closes once the server acknowledges the RESET_STREAM.
+    ///
+    /// The reset follows the whole response. Reads after a reset aren't covered: if the server acknowledges
+    /// the RESET_STREAM before the response ends, SwiftNetwork never closes the stream.
     func testResetStreamOnlyHalfClosesOutput() async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
@@ -2271,28 +2353,27 @@ final class SyncIntegrationTests: XCTestCase {
             ).map { channel }
         }.get()
 
-        // Send the request first so the server has something to respond to
+        // Send the request, and wait for the whole response before resetting: a RESET_STREAM that
+        // reaches the server before it has responded leaves both streams open for good, as
+        // SwiftNetwork then never closes them.
         try await requestStreamChannel.writeAndFlush(ByteBuffer(string: "GET /foo")).get()
-        // Add a small delay here to make sure the RESET_STREAM goes out on the next packet
-        try await Task.sleep(for: .milliseconds(5))
-        // Now reset our output side — this should NOT close the channel
-        let resetPromise = requestStreamChannel.eventLoop.makePromise(of: Void.self)
-        requestStreamChannel.triggerUserOutboundEvent(
-            NIOQUICHelpers.QUICResetStreamEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(42)!),
-            promise: resetPromise
-        )
-        try await resetPromise.futureResult.get()
-
-        // The channel should still be active (input side is still open)
-        let isActive = try await requestStreamChannel.eventLoop.submit {
-            requestStreamChannel.isActive
-        }.get()
-        XCTAssertTrue(isActive, "Channel should still be active after resetStream (only output half-closed)")
-
-        // We should still receive the server's response on the read side
         try await gotResponsePromise.futureResult.get()
         let response = responseBuffer.withLockedValue { $0 }
         XCTAssertEqual(response, ByteBuffer(string: "<b>Success</b>"))
+
+        // Now reset our output side — this should NOT close the channel. Check in the same event
+        // loop tick: once the server acknowledges the RESET_STREAM, both directions are done and
+        // the stream closes.
+        let isActive = try await requestStreamChannel.eventLoop.flatSubmit {
+            let resetPromise = requestStreamChannel.eventLoop.makePromise(of: Void.self)
+            requestStreamChannel.triggerUserOutboundEvent(
+                NIOQUICHelpers.QUICResetStreamEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(42)!),
+                promise: resetPromise
+            )
+            let isActive = requestStreamChannel.isActive
+            return resetPromise.futureResult.map { isActive }
+        }.get()
+        XCTAssertTrue(isActive, "Channel should still be active after resetStream (only output half-closed)")
 
         try await requestStreamChannel.closeFuture.get()
 

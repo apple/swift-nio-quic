@@ -20,7 +20,7 @@ import NIOCore
 /// route to that handle. Retiring a connection ID drops one route; it never moves a connection or
 /// invalidates a handle, so a connection with no routes left is unreachable by the peer but still
 /// identifiable, and is removed with ``remove(_:)`` when it closes.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 struct ConnectionRegistry<Value> {
     // Note: 'connections' and 'connectionIDs' are separate: this avoids the  `values` iterator
     // retaining the IDs array each time it's called (which can be frequent, e.g. on writability
@@ -136,7 +136,7 @@ struct ConnectionRegistry<Value> {
 }
 
 /// What the registry needs from a connection.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 protocol QUICConnectionRegistryView {
     func shutdown(promise: EventLoopPromise<Void>?)
     func forceClose()
@@ -150,17 +150,18 @@ private final class ShutdownRace {
     var finished = false
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension ConnectionRegistry where Value: QUICConnectionRegistryView {
     /// Shut down every registered connection, racing graceful completion against `deadline`.
     ///
     /// If all connections drain before the deadline, `promise` succeeds. If the deadline wins,
     /// any connections still open are torn down abruptly via `parentChannelInactive` and the
     /// promise still succeeds — the caller is told the shutdown completed even if it had to
-    /// be forced.
+    /// be forced. When `deadline` is `nil`, no time limit is enforced and `promise` succeeds
+    /// once all connections have closed.
     ///
     /// When `promise` is `nil` shutdown is best-effort and the deadline is ignored.
-    func shutdownConnections(deadline: NIODeadline, promise: EventLoopPromise<Void>.Isolated?) {
+    func shutdownConnections(deadline: NIODeadline?, promise: EventLoopPromise<Void>.Isolated?) {
         guard let promise = promise else {
             for view in self.values {
                 view.shutdown(promise: nil)
@@ -179,6 +180,14 @@ extension ConnectionRegistry where Value: QUICConnectionRegistryView {
         }
 
         let allCompleteFuture = EventLoopFuture.andAllComplete(futures, on: eventLoop)
+
+        guard let deadline else {
+            allCompleteFuture.assumeIsolated().whenComplete { _ in
+                promise.succeed(())
+            }
+            return
+        }
+
         let connectionsSnapshot = Array(self.values)
         let race = ShutdownRace()
 

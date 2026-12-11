@@ -18,9 +18,11 @@ import NIOCore
 import NIOPosix
 import Testing
 
+import struct NIOQUICHelpers.QUICStreamInitializerParameters
+
 @testable import NIOQUIC
 
-@Suite
+@Suite(.timeLimit(.minutes(1)))
 struct DatagramTests {
 
     func getChannelLoggers() -> (serverLogger: Logger, clientLogger: Logger) {
@@ -31,9 +33,8 @@ struct DatagramTests {
         return (serverLogger, clientLogger)
     }
 
-    @available(anyAppleOS 26, *)
-    @Test
-    func datagramRoundTrip() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func datagramRoundTrip() async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -111,9 +112,8 @@ struct DatagramTests {
         try await noMoreConnectionsPromise.futureResult.get()
     }
 
-    @available(anyAppleOS 26, *)
-    @Test
-    func datagramRoundTripWaitingForReadComplete() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func datagramRoundTripWaitingForReadComplete() async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -191,9 +191,8 @@ struct DatagramTests {
         try await noMoreConnectionsPromise.futureResult.get()
     }
 
-    @available(anyAppleOS 26, *)
-    @Test
-    func datagramsSentBeforeConnectionEstablishmentAreBuffered() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func datagramsSentBeforeConnectionEstablishmentAreBuffered() async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -249,9 +248,8 @@ struct DatagramTests {
         try await noMoreConnectionsPromise.futureResult.get()
     }
 
-    @available(anyAppleOS 26, *)
-    @Test
-    func streamRoundTripWithDatagramsEnabled() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func streamRoundTripWithDatagramsEnabled() async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -318,9 +316,8 @@ struct DatagramTests {
         try await noMoreConnectionsPromise.futureResult.get()
     }
 
-    @available(anyAppleOS 26, *)
-    @Test
-    func unidirectionalDatagramAdvertisement() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func unidirectionalDatagramAdvertisement() async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -430,9 +427,8 @@ struct DatagramTests {
 
     /// A datagram larger than the peer's advertised `max_datagram_frame_size` is rejected locally,
     /// before it reaches the transport; the connection stays open and unrelated writes still work.
-    @available(anyAppleOS 26, *)
-    @Test
-    func oversizedDatagramIsDroppedAndConnectionStaysOpen() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func oversizedDatagramIsDroppedAndConnectionStaysOpen() async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -540,7 +536,7 @@ struct DatagramTests {
         try await serverChannel.close()
     }
 
-    @available(anyAppleOS 26, *)
+    @available(anyAppleOS 27, *)
     @Test(arguments: [
         (InitialPacketSize.fixed(1200), [6]),
         (InitialPacketSize.fixed(1350), [1250, 6]),
@@ -626,9 +622,8 @@ struct DatagramTests {
         try await serverChannel.close()
     }
 
-    @available(anyAppleOS 26, *)
-    @Test
-    func serverPacketSizeMatchesClientInitial() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func serverPacketSizeMatchesClientInitial() async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -717,12 +712,88 @@ struct DatagramTests {
 
         try await serverChannel.close()
     }
+
+    /// Attaching a stream's flow needs no event context held, and a datagram's `channelRead` runs
+    /// once the connection has released it.
+    ///
+    /// Unidirectional: a client's first bidirectional stream reuses the one the connection created
+    /// up front, which attaches no new flow.
+    @available(anyAppleOS 27, *)
+    @Test func streamOpenedFromADatagramReadOpens() async throws {
+        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
+        let loggers = getChannelLoggers()
+        let host = "127.0.0.1"
+        let datagram = ByteBuffer(string: "open a stream")
+        let request = ByteBuffer(string: "opened from channelRead")
+
+        let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
+        let serverReceivedPromise = eventLoopGroup.any().makePromise(of: ByteBuffer.self)
+        let streamOpenedPromise = eventLoopGroup.any().makePromise(of: (any Channel).self)
+
+        let serverChannel = try await createServerChannel(
+            eventLoopGroup: eventLoopGroup,
+            host: host,
+            port: 0,
+            logger: loggers.serverLogger,
+            inboundConnectionInitializer: { connectionChannel, _ in
+                connectionChannel.eventLoop.makeCompletedFuture {
+                    try connectionChannel.pipeline.syncOperations.addHandler(
+                        DatagramCapture(onDatagram: { connectionChannel.writeAndFlush($0, promise: nil) })
+                    )
+                }
+            },
+            inboundStreamInitializer: { streamChannel in
+                streamChannel.eventLoop.makeCompletedFuture {
+                    try streamChannel.pipeline.syncOperations.addHandler(
+                        ResponseCapture(response: request, receivedPromise: serverReceivedPromise)
+                    )
+                }
+            },
+            noMoreConnections: {
+                noMoreConnectionsPromise.succeed()
+            }
+        ).get()
+        let serverPort = serverChannel.localAddress!.port!
+
+        let clientChannel = try await createClientChannel(
+            eventLoopGroup: eventLoopGroup,
+            host: host,
+            port: 0,
+            logger: loggers.clientLogger
+        ).get()
+
+        let (clientConnectionChannel, _) = try await connectOutbound(
+            clientChannel,
+            host: host,
+            port: serverPort
+        ) { connectionChannel, streamCreator in
+            connectionChannel.eventLoop.makeCompletedFuture {
+                try connectionChannel.pipeline.syncOperations.addHandler(
+                    StreamOpeningDatagramHandler(
+                        streamCreator: streamCreator,
+                        request: request,
+                        streamOpened: streamOpenedPromise
+                    )
+                )
+            }
+        }
+
+        // The server echoes it, and the client's handler opens the stream when the echo arrives.
+        clientConnectionChannel.writeAndFlush(datagram, promise: nil)
+
+        _ = try await streamOpenedPromise.futureResult.get()
+        let serverReceived = try await serverReceivedPromise.futureResult.get()
+        #expect(serverReceived == request)
+
+        try await serverChannel.close()
+        try await noMoreConnectionsPromise.futureResult.get()
+    }
 }
 
 /// Opens an outbound QUIC connection on `clientChannel` to `host:port`, running
 /// `connectionInitializer` on the connection channel. The client never accepts inbound streams in
 /// these tests.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 func connectOutbound(
     _ clientChannel: any Channel,
     host: String,
@@ -744,7 +815,7 @@ func connectOutbound(
 
 /// Opens a bidirectional stream, writes `signal`, and waits for the server to report receipt via
 /// `serverReceived` — a lightweight handshake proving the connection reached the connected state.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 func performSyncHandshake(
     _ streamCreator: QUICStreamCreator,
     signal: ByteBuffer,
@@ -759,7 +830,7 @@ func performSyncHandshake(
 
 /// Succeeds `receivedPromise` on the first byte of stream data. Used purely as a
 /// synchronization signal to prove a connection has reached the connected state.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 private final class SyncSignalHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
 
@@ -775,7 +846,7 @@ private final class SyncSignalHandler: ChannelInboundHandler {
 }
 
 /// Captures inbound QUIC datagrams delivered on the connection channel.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class DatagramCapture: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
 
@@ -792,7 +863,7 @@ final class DatagramCapture: ChannelInboundHandler {
 }
 
 /// Captures inbound QUIC datagrams delivered on the connection channel.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class DatagramCaptureOnReadComplete: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
 
@@ -815,7 +886,7 @@ final class DatagramCaptureOnReadComplete: ChannelInboundHandler {
 }
 
 /// Sets `flag` to `true` on the first stream read.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 private final class StreamReadFlagHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
 
@@ -832,7 +903,7 @@ private final class StreamReadFlagHandler: ChannelInboundHandler {
 
 /// Echoes a fixed response once it has received the expected request bytes,
 /// then closes the stream.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 private final class StreamEchoHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias OutboundOut = ByteBuffer
@@ -860,7 +931,7 @@ private final class StreamEchoHandler: ChannelInboundHandler {
 }
 
 /// Captures the first response buffer received on a request stream.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 private final class ResponseCapture: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
 
@@ -883,7 +954,7 @@ private final class ResponseCapture: ChannelInboundHandler {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 private final class DirectlySendADatagramHandler: ChannelOutboundHandler {
     typealias OutboundIn = ByteBuffer
     typealias OutboundOut = ByteBuffer
@@ -906,7 +977,7 @@ private final class DirectlySendADatagramHandler: ChannelOutboundHandler {
 /// from here — `errorCaught` runs on an event-loop thread outside the test's task, so under the
 /// concurrent test execution our CI uses the issue would misattribute. Tests assert on the recorded
 /// errors from their own task instead.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 private final class ErrorRecordingHandler: ChannelInboundHandler {
     typealias InboundIn = Any
 
@@ -919,5 +990,32 @@ private final class ErrorRecordingHandler: ChannelInboundHandler {
     func errorCaught(context: ChannelHandlerContext, error: any Error) {
         self.errors.withLockedValue { $0.append("\(error)") }
         context.fireErrorCaught(error)
+    }
+}
+
+/// Opens a unidirectional stream when a datagram arrives, from inside `channelRead`, and writes
+/// `request` on it.
+@available(anyAppleOS 27, *)
+private final class StreamOpeningDatagramHandler: ChannelInboundHandler {
+    typealias InboundIn = ByteBuffer
+
+    private let streamCreator: QUICStreamCreator
+    private let request: ByteBuffer
+    private let streamOpened: EventLoopPromise<any Channel>
+
+    init(streamCreator: QUICStreamCreator, request: ByteBuffer, streamOpened: EventLoopPromise<any Channel>) {
+        self.streamCreator = streamCreator
+        self.request = request
+        self.streamOpened = streamOpened
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let request = self.request
+        self.streamCreator.assumeIsolated().createUnidirectionalStream { parameters in
+            parameters.channel.eventLoop.makeCompletedFuture {
+                parameters.channel.writeAndFlush(request, promise: nil)
+                return parameters.channel
+            }
+        }.cascade(to: self.streamOpened)
     }
 }

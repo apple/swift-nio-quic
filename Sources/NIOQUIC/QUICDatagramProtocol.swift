@@ -13,13 +13,14 @@
 //===----------------------------------------------------------------------===//
 
 import NIOCore
+@_spi(Essentials) import SwiftNetwork
 
 /// The datagram transport interface `SwiftNetworkQUICConnection` writes to and reads from.
 ///
 /// This exists so the connection does not depend on the SwiftNetwork-backed
 /// `QUICDatagramTransport` directly: production code is backed by `QUICDatagramTransport`, while
 /// tests can install a test double.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 protocol QUICDatagramProtocol<Connection> {
     associatedtype Connection: AnyObject
 
@@ -35,17 +36,17 @@ protocol QUICDatagramProtocol<Connection> {
     func write(datagram: ByteBuffer) -> Bool
 
     /// Sends any datagrams buffered since the last `flush()`.
-    func flush()
+    func flush(in eventContext: inout NetworkContext.EventContext)
 
     /// Detaches the underlying flow and clears the current reader.
-    func close()
+    func close(in eventContext: inout NetworkContext.EventContext)
 
     /// Sets the connection which receives datagrams and errors from this transport.
     func setReader(connection: Connection)
 
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
     /// The connection's datagram transport, either the real SwiftNetwork-backed flow
     /// (statically dispatched) or an existential test conformance.
@@ -55,7 +56,7 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension SwiftNetworkQUICConnection.DatagramTransport: QUICDatagramProtocol where Consumer: ~Copyable {
     func write(datagram: ByteBuffer) -> Bool {
         switch self {
@@ -66,21 +67,21 @@ extension SwiftNetworkQUICConnection.DatagramTransport: QUICDatagramProtocol whe
         }
     }
 
-    func flush() {
+    func flush(in eventContext: inout NetworkContext.EventContext) {
         switch self {
         case .live(let transport):
-            transport.flush()
+            transport.flush(in: &eventContext)
         case .test(let transport):
-            transport.flush()
+            transport.flush(in: &eventContext)
         }
     }
 
-    func close() {
+    func close(in eventContext: inout NetworkContext.EventContext) {
         switch self {
         case .live(let transport):
-            transport.close()
+            transport.close(in: &eventContext)
         case .test(let transport):
-            transport.close()
+            transport.close(in: &eventContext)
         }
     }
 

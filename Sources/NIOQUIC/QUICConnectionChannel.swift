@@ -17,8 +17,10 @@ import NIOCore
 import NIOQUICHelpers
 import Synchronization
 
+import struct NIOConcurrencyHelpers.NIOLockedValueBox
+
 /// A channel for a QUIC connection.
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 final class QUICConnectionChannel<Consumer: QUICStreamConsumer & ~Copyable>: @unchecked Sendable {
     // @unchecked because of the IUO ChannelPipeline, which is never mutated after `init`.
     // The `ChannelPipeline` breaks the retain cycle between it and this channel.
@@ -176,7 +178,7 @@ final class QUICConnectionChannel<Consumer: QUICStreamConsumer & ~Copyable>: @un
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 enum QUICInboundStreamInitializer {
     /// Hand new streams to a multiplexer continuation. Used by the typed-output
     /// `QUICConnection<Output>` path.
@@ -187,7 +189,7 @@ enum QUICInboundStreamInitializer {
 
 // MARK: Channel conformance
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel: Channel where Consumer: ~Copyable {
     var closeFuture: EventLoopFuture<Void> {
         self.closePromise.futureResult
@@ -284,7 +286,7 @@ extension QUICConnectionChannel: Channel where Consumer: ~Copyable {
 
 // MARK: ChannelCore conformance
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel: ChannelCore where Consumer: ~Copyable {
     func localAddress0() throws -> SocketAddress {
         self.eventLoop.assertInEventLoop()
@@ -393,7 +395,7 @@ extension QUICConnectionChannel: ChannelCore where Consumer: ~Copyable {
 
 // MARK: - Connection view
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel where Consumer: ~Copyable {
     /// A view of the channel used by the underlying connection.
     ///
@@ -418,34 +420,37 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 @available(*, unavailable)
 extension QUICConnectionChannel.ConnectionView: Sendable where Consumer: ~Copyable {}
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel.ConnectionView where Consumer: ~Copyable {
     /// The connection associated a new ID with itself, update the routing table so that the new
     /// ID is routed to this connection.
+    ///
+    /// Called with the event context held, so it must only update the routing table. The
+    /// connection then reports a successful association with ``connectionIDAssociated(_:)``.
     func associate(_ newID: QUICConnectionID) -> Bool {
-        let associated = self._channel._registrar.associate(newID)
-
-        if associated {
-            let event = QUICSCIDAssociatedEvent(scid: newID)
-            self._channel.pipeline.fireUserInboundEventTriggered(event)
-        }
-
-        return associated
+        self._channel._registrar.associate(newID)
     }
 
     /// The connection retired the given ID, update the routing table to drop the retired ID.
+    ///
+    /// Called with the event context held, so it must only update the routing table. The
+    /// connection then reports a successful retirement with ``connectionIDRetired(_:)``.
     func retire(_ id: QUICConnectionID) -> Bool {
-        let retired = self._channel._registrar.retire(id)
+        self._channel._registrar.retire(id)
+    }
 
-        if retired {
-            self._channel.pipeline.fireUserInboundEventTriggered(QUICSCIDRetiredEvent(scid: id))
-        }
+    /// The connection associated `newID` with itself.
+    func connectionIDAssociated(_ newID: QUICConnectionID) {
+        self._channel.pipeline.fireUserInboundEventTriggered(QUICSCIDAssociatedEvent(scid: newID))
+    }
 
-        return retired
+    /// The connection retired `id`.
+    func connectionIDRetired(_ id: QUICConnectionID) {
+        self._channel.pipeline.fireUserInboundEventTriggered(QUICSCIDRetiredEvent(scid: id))
     }
 
     /// Generate a new connection ID for the connection.
@@ -518,7 +523,7 @@ extension QUICConnectionChannel.ConnectionView where Consumer: ~Copyable {
 
 // MARK: - Transport view
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel where Consumer: ~Copyable {
     /// A view of the channel used by the transport (i.e. UDP channel).
     struct TransportView {
@@ -535,15 +540,15 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 @available(*, unavailable)
 extension QUICConnectionChannel.TransportView: Sendable where Consumer: ~Copyable {}
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel.TransportView: QUICConnectionRegistryView
 where Consumer: ~Copyable {}
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel.TransportView where Consumer: ~Copyable {
     /// Configure the pipeline, then complete `promise`.
     ///
@@ -647,7 +652,7 @@ extension QUICConnectionChannel.TransportView where Consumer: ~Copyable {
 
 // MARK: - Close & inactive
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel where Consumer: ~Copyable {
     private func _connectionActivated(peerMaxDatagramFrameSize: Int) {
         self.eventLoop.assertInEventLoop()
@@ -881,7 +886,7 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
 
 // MARK: - Parent channel events
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel where Consumer: ~Copyable {
     func setConsumer(_ consumer: consuming Consumer) {
         self.eventLoop.assertInEventLoop()
@@ -901,7 +906,7 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
     }
 }
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel where Consumer: ~Copyable {
     fileprivate func drainStreamTable() {
         self.eventLoop.assertInEventLoop()
@@ -956,6 +961,12 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
             // the lower protocol). Their own closeFutures may resolve on a later tick, but we
             // don't wait — that's the whole point of force-close.
             _ = self._connection.closeAllStreams()
+            // If there is a stream table, close its streams as well.
+            if let table = self._table {
+                table.closeAll(error: nil, disconnect: nil, into: &self._consumer!)
+                // Drop the opener so new streams can't be created.
+                table.opener = nil
+            }
             self.completeChannelInactive(error: nil)
         }
     }
@@ -1027,7 +1038,7 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
 
 // MARK: - Outbound streams
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel where Consumer: ~Copyable {
     fileprivate func _createOutboundStream(
         type: QUICStreamType,
@@ -1092,7 +1103,7 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
 
 // MARK: - Streams
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel where Consumer: ~Copyable {
     func setInboundStreamInitializer(_ initializer: QUICInboundStreamInitializer) {
         self.eventLoop.assertInEventLoop()
@@ -1148,7 +1159,7 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
 
 // MARK: - Datagrams
 
-@available(anyAppleOS 26, *)
+@available(anyAppleOS 27, *)
 extension QUICConnectionChannel where Consumer: ~Copyable {
     /// Writes a datagram, applying the current negotiation state.
     func _writeDatagram(_ datagram: ByteBuffer, promise: EventLoopPromise<Void>?) {
