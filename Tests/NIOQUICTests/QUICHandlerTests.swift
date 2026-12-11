@@ -548,6 +548,105 @@ final class QUICHandlerTests: XCTestCase {
         XCTAssertNil(try self.channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self))
     }
 
+    /// Hands `datagram` to a new server handler. Returns what the server sent back, and how many
+    /// connections it created.
+    private func sendToNewServer(
+        _ datagram: ByteBuffer
+    ) throws -> (answers: [AddressedEnvelope<ByteBuffer>], acceptedConnections: Int) {
+        let eventLoop = EmbeddedEventLoop()
+        let channel = EmbeddedChannel(loop: eventLoop)
+        channel.localAddress = try SocketAddress(ipAddress: "127.0.0.0", port: 1234)
+        let acceptedConnections = NIOLockedValueBox(0)
+        let handler = Self.makeHandlerWithConnectionAccess(
+            channel: channel,
+            channelHandler: NIOLoopBound(MockChannelHandler(), eventLoop: eventLoop),
+            connectionIDLength: Int(QUICConnectionID.randomIDLength),
+            connectionLimits: .unlimited,
+            onConnectionAccepted: { _ in acceptedConnections.withLockedValue { $0 += 1 } }
+        )
+        try channel.pipeline.syncOperations.addHandler(handler)
+        defer { _ = try? channel.finish() }
+
+        let address = try SocketAddress(ipAddress: "127.0.0.0", port: 443)
+        channel.pipeline.fireChannelRead(AddressedEnvelope(remoteAddress: address, data: datagram))
+        channel.pipeline.fireChannelReadComplete()
+        eventLoop.run()
+
+        var answers: [AddressedEnvelope<ByteBuffer>] = []
+        while let answer = try channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self) {
+            answers.append(answer)
+        }
+        return (answers, acceptedConnections.withLockedValue { $0 })
+    }
+
+    func testChannelRead_whenVersionIsUnsupported_createsNoConnection() throws {
+        var v2Initial = ByteBuffer(
+            bytes: QUICPackets.initial(
+                destinationID: .random(using: &self.randomNumberGenerator),
+                sourceID: .random(using: &self.randomNumberGenerator),
+                token: [],
+                version: 2
+            )
+        )
+        v2Initial.addPadding(ensuringMinimumLengthOf: 1200)
+        let datagrams: [(description: String, datagram: ByteBuffer)] = [
+            (
+                "an unsupported version",
+                ByteBuffer(
+                    bytes: QUICPackets.versionNegotiation(
+                        destinationID: .random(using: &self.randomNumberGenerator),
+                        sourceID: .random(using: &self.randomNumberGenerator),
+                        version: [0xDE, 0xAD, 0xBE, 0xEF],
+                        payloadLength: 1200
+                    )
+                )
+            ),
+            (
+                "an unsupported version in a short datagram",
+                ByteBuffer(
+                    bytes: QUICPackets.versionNegotiation(
+                        destinationID: .random(using: &self.randomNumberGenerator),
+                        sourceID: .random(using: &self.randomNumberGenerator),
+                        version: [0xDE, 0xAD, 0xBE, 0xEF],
+                        payloadLength: 0
+                    )
+                )
+            ),
+            (
+                "a Version Negotiation packet",
+                ByteBuffer(
+                    bytes: QUICPackets.versionNegotiation(
+                        destinationID: .random(using: &self.randomNumberGenerator),
+                        sourceID: .random(using: &self.randomNumberGenerator),
+                        payloadLength: 1200
+                    )
+                )
+            ),
+            ("a QUIC v2 Initial", v2Initial),
+        ]
+
+        for (description, datagram) in datagrams {
+            let (_, acceptedConnections) = try self.sendToNewServer(datagram)
+            XCTAssertEqual(acceptedConnections, 0, "\(description) created a connection")
+        }
+    }
+
+    func testChannelRead_whenVersionNegotiationWouldBeShorterThanAPacket_sendsNoVersionNegotiation() throws {
+        // With empty connection IDs, the Version Negotiation packet would be shorter than the
+        // smallest packet SwiftNetwork builds (21 bytes), so it fails to build one.
+        let packet = QUICPackets.versionNegotiation(
+            destinationID: nil,
+            sourceID: nil,
+            version: [0xDE, 0xAD, 0xBE, 0xEF],
+            payloadLength: 1200
+        )
+
+        let (answers, acceptedConnections) = try self.sendToNewServer(ByteBuffer(bytes: packet))
+
+        XCTAssertEqual(answers.count, 0)
+        XCTAssertEqual(acceptedConnections, 0)
+    }
+
     // MARK: - Parsing failures
 
     func testChannelRead_whenPacketFailsToParse_doesNotFireError() throws {
