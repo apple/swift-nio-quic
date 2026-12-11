@@ -250,7 +250,7 @@ final class QUICHandlerTests: XCTestCase {
         )
         XCTAssertEqual(outboundHeader?.sourceConnectionID, connectionID)
         XCTAssertEqual(outboundHeader?.destinationConnectionID, connectionID)
-        XCTAssertEqual(outboundHeader?.type, .versionNegotiation)
+        XCTAssertEqual(outboundHeader?.type, .unsupportedVersion)
     }
 
     func testChannelReadComplete_whenNoWrite() throws {
@@ -421,6 +421,230 @@ final class QUICHandlerTests: XCTestCase {
         channel.pipeline.fireChannelReadComplete()
 
         XCTAssertNil(try channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self))
+    }
+
+    // MARK: - Version negotiation
+
+    func testChannelRead_whenUnsupportedVersionPacketIsLargeEnough_sendsVersionNegotiation() throws {
+        let destinationID = QUICConnectionID.random(using: &self.randomNumberGenerator)
+        let sourceID = QUICConnectionID.random(using: &self.randomNumberGenerator)
+        let packet = QUICPackets.versionNegotiation(
+            destinationID: destinationID,
+            sourceID: sourceID,
+            version: [0xDE, 0xAD, 0xBE, 0xEF],
+            payloadLength: 1200
+        )
+        let address = try SocketAddress(ipAddress: "127.0.0.0", port: 443)
+        self.channel.pipeline.fireChannelRead(
+            AddressedEnvelope<ByteBuffer>(remoteAddress: address, data: ByteBuffer(bytes: packet))
+        )
+        self.channel.pipeline.fireChannelReadComplete()
+
+        let outbound = try XCTUnwrap(try self.channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self))
+        XCTAssertEqual(outbound.remoteAddress, address)
+
+        let outboundHeader = try XCTUnwrap(outbound.data.parseQUICPacketHeader(destinationIDLength: 8))
+        XCTAssertEqual(outboundHeader.type, .versionNegotiation)
+        XCTAssertEqual(outboundHeader.version, .negotiation)
+        // RFC 9000 § 17.2.1: the server echoes the incoming SCID as its DCID and vice versa.
+        XCTAssertEqual(outboundHeader.destinationConnectionID, sourceID)
+        XCTAssertEqual(outboundHeader.sourceConnectionID, destinationID)
+        // RFC 9000 § 6.3: advertise v1 plus the reserved/grease pattern, matching SwiftNetwork's
+        // own server-side `sendVersionNegotiation`.
+        XCTAssertEqual(
+            Array(outbound.data.readableBytesView.suffix(8)),
+            [0, 0, 0, 1, 0x1a, 0x2a, 0x3a, 0x4a]
+        )
+
+        XCTAssertNil(try self.channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self))
+    }
+
+    func testChannelRead_whenForcedVersionNegotiationPatternPacketIsLargeEnough_sendsVersionNegotiation() throws {
+        // RFC 9000 § 15: versions matching 0x?a?a?a?a are reserved to force a version
+        // negotiation exchange and must be treated the same as any other unsupported version.
+        let destinationID = QUICConnectionID.random(using: &self.randomNumberGenerator)
+        let sourceID = QUICConnectionID.random(using: &self.randomNumberGenerator)
+        let packet = QUICPackets.versionNegotiation(
+            destinationID: destinationID,
+            sourceID: sourceID,
+            version: [0x1a, 0x2a, 0x3a, 0x4a],
+            payloadLength: 1200
+        )
+        let address = try SocketAddress(ipAddress: "127.0.0.0", port: 443)
+        self.channel.pipeline.fireChannelRead(
+            AddressedEnvelope<ByteBuffer>(remoteAddress: address, data: ByteBuffer(bytes: packet))
+        )
+        self.channel.pipeline.fireChannelReadComplete()
+
+        let outbound = try XCTUnwrap(try self.channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self))
+        let outboundHeader = try XCTUnwrap(outbound.data.parseQUICPacketHeader(destinationIDLength: 8))
+        XCTAssertEqual(outboundHeader.version, .negotiation)
+        XCTAssertEqual(outboundHeader.destinationConnectionID, sourceID)
+        XCTAssertEqual(outboundHeader.sourceConnectionID, destinationID)
+
+        XCTAssertNil(try self.channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self))
+    }
+
+    func testChannelRead_whenV2InitialIsLargeEnough_sendsVersionNegotiation() throws {
+        // SwiftNetwork only supports QUIC v1, so a QUIC v2 (RFC 9369) Initial gets a Version
+        // Negotiation reply instead of creating a connection.
+        let destinationID = QUICConnectionID.random(using: &self.randomNumberGenerator)
+        let sourceID = QUICConnectionID.random(using: &self.randomNumberGenerator)
+        let packet = QUICPackets.initial(
+            destinationID: destinationID,
+            sourceID: sourceID,
+            token: [],
+            version: 2
+        )
+        var buffer = ByteBuffer(bytes: packet)
+        buffer.addPadding(ensuringMinimumLengthOf: 1200)
+        let address = try SocketAddress(ipAddress: "127.0.0.0", port: 443)
+        self.channel.pipeline.fireChannelRead(
+            AddressedEnvelope<ByteBuffer>(remoteAddress: address, data: buffer)
+        )
+        self.channel.pipeline.fireChannelReadComplete()
+
+        let outbound = try XCTUnwrap(try self.channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self))
+        let outboundHeader = try XCTUnwrap(outbound.data.parseQUICPacketHeader(destinationIDLength: 8))
+        XCTAssertEqual(outboundHeader.version, .negotiation)
+        XCTAssertEqual(outboundHeader.destinationConnectionID, sourceID)
+        XCTAssertEqual(outboundHeader.sourceConnectionID, destinationID)
+
+        XCTAssertNil(try self.channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self))
+    }
+
+    func testChannelRead_whenUnsupportedVersionPacketIsTooSmall_sendsNoVersionNegotiation() throws {
+        // RFC 9000 § 5.2.2, § 14.1: servers MUST drop smaller packets that specify unsupported
+        // versions instead of responding.
+        let packet = QUICPackets.versionNegotiation(
+            destinationID: .random(using: &self.randomNumberGenerator),
+            sourceID: .random(using: &self.randomNumberGenerator),
+            version: [0xDE, 0xAD, 0xBE, 0xEF],
+            payloadLength: 0
+        )
+        let address = try SocketAddress(ipAddress: "127.0.0.0", port: 443)
+        self.channel.pipeline.fireChannelRead(
+            AddressedEnvelope<ByteBuffer>(remoteAddress: address, data: ByteBuffer(bytes: packet))
+        )
+        self.channel.pipeline.fireChannelReadComplete()
+
+        XCTAssertNil(try self.channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self))
+    }
+
+    func testChannelRead_whenActualVersionNegotiationPacketIsReceived_sendsNoVersionNegotiation() throws {
+        // RFC 9000 § 6.1: an endpoint MUST NOT send a Version Negotiation packet in response to
+        // receiving one (version is 0).
+        let packet = QUICPackets.versionNegotiation(
+            destinationID: .random(using: &self.randomNumberGenerator),
+            sourceID: .random(using: &self.randomNumberGenerator),
+            payloadLength: 1200
+        )
+        let address = try SocketAddress(ipAddress: "127.0.0.0", port: 443)
+        self.channel.pipeline.fireChannelRead(
+            AddressedEnvelope<ByteBuffer>(remoteAddress: address, data: ByteBuffer(bytes: packet))
+        )
+        self.channel.pipeline.fireChannelReadComplete()
+
+        XCTAssertNil(try self.channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self))
+    }
+
+    /// Hands `datagram` to a new server handler. Returns what the server sent back, and how many
+    /// connections it created.
+    private func sendToNewServer(
+        _ datagram: ByteBuffer
+    ) throws -> (answers: [AddressedEnvelope<ByteBuffer>], acceptedConnections: Int) {
+        let eventLoop = EmbeddedEventLoop()
+        let channel = EmbeddedChannel(loop: eventLoop)
+        channel.localAddress = try SocketAddress(ipAddress: "127.0.0.0", port: 1234)
+        let acceptedConnections = NIOLockedValueBox(0)
+        let handler = Self.makeHandlerWithConnectionAccess(
+            channel: channel,
+            channelHandler: NIOLoopBound(MockChannelHandler(), eventLoop: eventLoop),
+            connectionIDLength: Int(QUICConnectionID.randomIDLength),
+            connectionLimits: .unlimited,
+            onConnectionAccepted: { _ in acceptedConnections.withLockedValue { $0 += 1 } }
+        )
+        try channel.pipeline.syncOperations.addHandler(handler)
+        defer { _ = try? channel.finish() }
+
+        let address = try SocketAddress(ipAddress: "127.0.0.0", port: 443)
+        channel.pipeline.fireChannelRead(AddressedEnvelope(remoteAddress: address, data: datagram))
+        channel.pipeline.fireChannelReadComplete()
+        eventLoop.run()
+
+        var answers: [AddressedEnvelope<ByteBuffer>] = []
+        while let answer = try channel.readOutbound(as: AddressedEnvelope<ByteBuffer>.self) {
+            answers.append(answer)
+        }
+        return (answers, acceptedConnections.withLockedValue { $0 })
+    }
+
+    func testChannelRead_whenVersionIsUnsupported_createsNoConnection() throws {
+        var v2Initial = ByteBuffer(
+            bytes: QUICPackets.initial(
+                destinationID: .random(using: &self.randomNumberGenerator),
+                sourceID: .random(using: &self.randomNumberGenerator),
+                token: [],
+                version: 2
+            )
+        )
+        v2Initial.addPadding(ensuringMinimumLengthOf: 1200)
+        let datagrams: [(description: String, datagram: ByteBuffer)] = [
+            (
+                "an unsupported version",
+                ByteBuffer(
+                    bytes: QUICPackets.versionNegotiation(
+                        destinationID: .random(using: &self.randomNumberGenerator),
+                        sourceID: .random(using: &self.randomNumberGenerator),
+                        version: [0xDE, 0xAD, 0xBE, 0xEF],
+                        payloadLength: 1200
+                    )
+                )
+            ),
+            (
+                "an unsupported version in a short datagram",
+                ByteBuffer(
+                    bytes: QUICPackets.versionNegotiation(
+                        destinationID: .random(using: &self.randomNumberGenerator),
+                        sourceID: .random(using: &self.randomNumberGenerator),
+                        version: [0xDE, 0xAD, 0xBE, 0xEF],
+                        payloadLength: 0
+                    )
+                )
+            ),
+            (
+                "a Version Negotiation packet",
+                ByteBuffer(
+                    bytes: QUICPackets.versionNegotiation(
+                        destinationID: .random(using: &self.randomNumberGenerator),
+                        sourceID: .random(using: &self.randomNumberGenerator),
+                        payloadLength: 1200
+                    )
+                )
+            ),
+            ("a QUIC v2 Initial", v2Initial),
+        ]
+
+        for (description, datagram) in datagrams {
+            let (_, acceptedConnections) = try self.sendToNewServer(datagram)
+            XCTAssertEqual(acceptedConnections, 0, "\(description) created a connection")
+        }
+    }
+
+    func testChannelRead_whenVersionNegotiationWouldBeShorterThanAPacket_sendsNoVersionNegotiation() throws {
+        // With empty connection IDs, the Version Negotiation packet would be shorter than the
+        // smallest packet SwiftNetwork builds (21 bytes), so it fails to build one.
+        let packet = QUICPackets.versionNegotiation(
+            destinationID: nil,
+            sourceID: nil,
+            version: [0xDE, 0xAD, 0xBE, 0xEF],
+            payloadLength: 1200
+        )
+
+        let (answers, acceptedConnections) = try self.sendToNewServer(ByteBuffer(bytes: packet))
+
+        XCTAssertEqual(answers.count, 0)
+        XCTAssertEqual(acceptedConnections, 0)
     }
 
     // MARK: - Parsing failures
