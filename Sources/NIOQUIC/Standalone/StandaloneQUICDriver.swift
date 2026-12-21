@@ -296,6 +296,14 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             wakeup.request()
         }
 
+        if let keepAliveInterval = configuration.keepAliveInterval {
+            // The connection keeps the interval until it connects. Unlike the SwiftNetwork stack's
+            // stream handlers, it takes the interval as it is, not in whole seconds; zero turns
+            // keep-alives off.
+            let metadata = driver.connection.getConnectionMetadata()?.connectionMetadata
+            metadata?.setKeepalive(keepAlive: NetworkDuration(duration: keepAliveInterval))
+        }
+
         driver.advanceClock()
         driver.connection.connect()
         driver.afterCall()

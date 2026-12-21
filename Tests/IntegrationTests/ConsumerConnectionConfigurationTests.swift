@@ -27,15 +27,6 @@ struct ConsumerConnectionConfigurationTests {
     @available(anyAppleOS 27, *)
     @Test(arguments: DriverPairing.all)
     func keepalivesHoldAnIdleConnectionOpen(drivers: DriverPairing) async throws {
-        try await withKnownIssue("The standalone driver sets no keep-alive interval yet (PR 1.5)") {
-            try await Self.keepalivesHoldAnIdleConnectionOpen(drivers: drivers)
-        } when: {
-            drivers.client == .standalone
-        }
-    }
-
-    @available(anyAppleOS 27, *)
-    private static func keepalivesHoldAnIdleConnectionOpen(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
 
         try await withConsumerPair(
