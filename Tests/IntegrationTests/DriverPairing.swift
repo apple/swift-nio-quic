@@ -29,7 +29,17 @@ struct DriverPairing: Hashable, Sendable, CustomTestStringConvertible {
 
     /// Every pairing to run a test on, the mixed ones included: they check that the drivers interoperate.
     static var all: [Self] {
-        [Self(client: .swiftNetwork, server: .swiftNetwork)]
+        [
+            Self(client: .swiftNetwork, server: .swiftNetwork),
+            Self(client: .standalone, server: .standalone),
+            Self(client: .swiftNetwork, server: .standalone),
+            Self(client: .standalone, server: .swiftNetwork),
+        ]
+    }
+
+    /// Whether either side runs on the standalone driver.
+    var involvesStandalone: Bool {
+        self.client == .standalone || self.server == .standalone
     }
 
     var testDescription: String {

@@ -248,21 +248,37 @@ public final class QUICHandler<Consumer: QUICStreamConsumer & ~Copyable> {
                 logger[metadataKey: LoggingKeys.addressRemote] = "\(remoteAddress)"
                 return logger
             }()
-            let quicConnection: SwiftNetworkQUICConnection<Consumer>
-            switch self.connectionDriver {
+            let quicConnection: CreatedConnection
+            switch self.connectionDriver.resolved(for: self.quicConfiguration, usesStreamTable: self.makeConsumer != nil) {
             case .swiftNetwork:
                 // The context is set when the channel becomes active so force unwrapping is okay here
-                quicConnection = try SwiftNetworkQUICConnection<Consumer>.client(
-                    configuration: self.quicConfiguration,
-                    sourceConnectionID: sourceConnectionID,
-                    statelessResetTokenGenerator: self.statelessResetTokenGenerator,
-                    serverName: serverName,
-                    asyncVerifier: asyncVerifierRunner?.asyncVerifier,
-                    localAddress: localAddress,
-                    remoteAddress: remoteAddress,
-                    eventLoop: self.context!.eventLoop,
-                    logger: connectionLogger,
-                    usesStreamTable: self.makeConsumer != nil
+                quicConnection = .swiftNetwork(
+                    try SwiftNetworkQUICConnection<Consumer>.client(
+                        configuration: self.quicConfiguration,
+                        sourceConnectionID: sourceConnectionID,
+                        statelessResetTokenGenerator: self.statelessResetTokenGenerator,
+                        serverName: serverName,
+                        asyncVerifier: asyncVerifierRunner?.asyncVerifier,
+                        localAddress: localAddress,
+                        remoteAddress: remoteAddress,
+                        eventLoop: self.context!.eventLoop,
+                        logger: connectionLogger,
+                        usesStreamTable: self.makeConsumer != nil
+                    )
+                )
+            case .standalone:
+                // The context is set when the channel becomes active so force unwrapping is okay here
+                quicConnection = .standalone(
+                    try StandaloneQUICDriver<Consumer>.client(
+                        configuration: self.quicConfiguration,
+                        sourceConnectionID: sourceConnectionID,
+                        serverName: serverName,
+                        asyncVerifier: asyncVerifierRunner?.asyncVerifier,
+                        localAddress: localAddress,
+                        remoteAddress: remoteAddress,
+                        eventLoop: self.context!.eventLoop,
+                        logger: connectionLogger
+                    )
                 )
             }
 
@@ -1046,21 +1062,37 @@ extension QUICHandler: ChannelInboundHandler where Consumer: ~Copyable {
         configuration.initialPacketSize = .fixed(
             configuration.initialPacketSize.size(forClientInitial: addressedEnvelope.data.readableBytes)
         )
-        let quicConnection: SwiftNetworkQUICConnection<Consumer>
+        let quicConnection: CreatedConnection
         do {
-            switch self.connectionDriver {
+            switch self.connectionDriver.resolved(for: configuration, usesStreamTable: self.makeConsumer != nil) {
             case .swiftNetwork:
                 // The context is set when the channel becomes active so force unwrapping is okay here
-                quicConnection = try SwiftNetworkQUICConnection<Consumer>.server(
-                    configuration: configuration,
-                    sourceConnectionID: newSourceConnectionID,
-                    statelessResetTokenGenerator: self.statelessResetTokenGenerator,
-                    authenticator: self.authenticator,
-                    localAddress: localAddress,
-                    remoteAddress: addressedEnvelope.remoteAddress,
-                    logger: connectionLogger,
-                    eventLoop: self.context!.eventLoop,
-                    usesStreamTable: self.makeConsumer != nil
+                quicConnection = .swiftNetwork(
+                    try SwiftNetworkQUICConnection<Consumer>.server(
+                        configuration: configuration,
+                        sourceConnectionID: newSourceConnectionID,
+                        statelessResetTokenGenerator: self.statelessResetTokenGenerator,
+                        authenticator: self.authenticator,
+                        localAddress: localAddress,
+                        remoteAddress: addressedEnvelope.remoteAddress,
+                        logger: connectionLogger,
+                        eventLoop: self.context!.eventLoop,
+                        usesStreamTable: self.makeConsumer != nil
+                    )
+                )
+            case .standalone:
+                // The context is set when the channel becomes active so force unwrapping is okay here
+                quicConnection = .standalone(
+                    try StandaloneQUICDriver<Consumer>.server(
+                        configuration: configuration,
+                        sourceConnectionID: newSourceConnectionID,
+                        statelessResetTokenGenerator: self.statelessResetTokenGenerator,
+                        authenticator: self.authenticator,
+                        localAddress: localAddress,
+                        remoteAddress: addressedEnvelope.remoteAddress,
+                        eventLoop: self.context!.eventLoop,
+                        logger: connectionLogger
+                    )
                 )
             }
         } catch {
@@ -1298,6 +1330,46 @@ extension QUICHandler.RegistrarView: Sendable where Consumer: ~Copyable {}
 
 @available(anyAppleOS 27, *)
 extension QUICHandler where Consumer: ~Copyable {
+    /// A connection, before its channel exists.
+    enum CreatedConnection {
+        case swiftNetwork(SwiftNetworkQUICConnection<Consumer>)
+        case standalone(StandaloneQUICDriver<Consumer>)
+    }
+
+    private func makeQUICConnectionChannel(
+        quicConnection: CreatedConnection,
+        handle: ConnectionHandle
+    ) -> QUICConnectionChannel<Consumer> {
+        switch quicConnection {
+        case .swiftNetwork(let connection):
+            return self.makeQUICConnectionChannel(quicConnection: connection, handle: handle)
+        case .standalone(let driver):
+            return self.makeQUICConnectionChannel(driver: driver, handle: handle)
+        }
+    }
+
+    private func makeQUICConnectionChannel(
+        driver: StandaloneQUICDriver<Consumer>,
+        handle: ConnectionHandle
+    ) -> QUICConnectionChannel<Consumer> {
+        let table = driver.streamTable
+
+        let channel = QUICConnectionChannel(
+            udpChannel: self.udpChannel,
+            connection: .standalone(driver),
+            registrar: .live(QUICHandler<Consumer>.RegistrarView(self, handle: handle)),
+            transport: .live(QUICHandler<Consumer>.ChildView(self)),
+            isServer: driver.role == .server,
+            table: table
+        )
+
+        if table != nil, let makeConsumer = self.makeConsumer {
+            channel.setConsumer(makeConsumer(QUICStreamConnection(channel: channel)))
+        }
+
+        return channel
+    }
+
     private func makeQUICConnectionChannel(
         quicConnection: SwiftNetworkQUICConnection<Consumer>,
         handle: ConnectionHandle

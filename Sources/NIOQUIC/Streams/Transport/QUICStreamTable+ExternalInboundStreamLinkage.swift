@@ -135,7 +135,8 @@ extension QUICStreamTable: ExternalInboundStreamLinkage where Consumer: ~Copyabl
         }
     }
 
-    private static func applicationErrorCode(_ error: NetworkError?) -> QUICApplicationErrorCode? {
+    /// The application error code a peer's RESET\_STREAM or STOP\_SENDING carried, if any.
+    static func applicationErrorCode(_ error: NetworkError?) -> QUICApplicationErrorCode? {
         switch error?.quicApplicationError {
         case .some(let code) where code >= 0:
             return QUICApplicationErrorCode(UInt64(code))
