@@ -50,43 +50,22 @@ struct QUICStreamCore: ~Copyable {
         self._needsReadVisit
     }
 
-    /// The handle used to talk to the SwiftNetwork stack.
-    private var handle: SwiftNetworkStreamHandle
-
     /// Temporary space for coalescing into when the consumer asks for reads to be coalesced and
     /// the leading frame doesn't contain enough bytes.
     private var coalescedBytes: [UInt8]
 
-    /// Creates a stream core which is not yet wired to the stack.
+    /// Creates a stream core.
     ///
     /// - Parameter id: The stream ID, if the stack has already assigned one.
     @usableFromInline
     init(id: QUICStreamID?) {
         self.id = id
         self.state = QUICStreamStateMachine()
-        self.handle = SwiftNetworkStreamHandle()
         self.pendingWrites = FrameArray()
         self.undeliveredReads = FrameArray()
         self.finPending = false
         self.coalescedBytes = []
         self._needsReadVisit = false
-    }
-
-    /// Attaches this stream core to the stack.
-    ///
-    /// - Precondition: The core hasn't attached before and has not closed.
-    mutating func attach(identifier: InstanceIdentifier, linkage: BaseOutboundStreamLinkage) {
-        self.handle.attach(linkage: linkage, identifier: identifier)
-    }
-
-    /// The stack's metadata for this stream, or `nil` if it isn't attached.
-    func metadata(in eventContext: inout NetworkContext.EventContext) -> ProtocolMetadata<QUICProtocol>? {
-        switch self.handle.invokeGetMetadata() {
-        case .proceed(let linkage, let identifier):
-            return linkage.invokeGetMetadata(for: identifier, in: &eventContext) as ProtocolMetadata<QUICProtocol>?
-        case .ignore:
-            return nil
-        }
     }
 
     /// Whether more data can be written to the stream.
@@ -146,40 +125,32 @@ extension QUICStreamCore {
         }
     }
 
-    /// Records the peer's STOP\_SENDING and answers it with RESET\_STREAM.
+    /// Records the peer's STOP\_SENDING, dropping what was queued if it is answered.
     ///
     /// - Parameter code: The application error code the peer sent.
-    mutating func receiveStopSending(
-        code: QUICApplicationErrorCode,
-        in eventContext: inout NetworkContext.EventContext
-    ) {
+    /// - Returns: Whether to answer it with RESET\_STREAM: the caller then aborts the stream's send
+    ///   side on the stack, with `code`.
+    mutating func receiveStopSending(code: QUICApplicationErrorCode) -> Bool {
         let action: QUICStreamStateMachine.ReceiveStopSendingAction
 
         do {
             action = try self.state.receiveStopSending(applicationErrorCode: code)
         } catch {
-            return  // Not connected, or a direction with no send side.
+            return false  // Not connected, or a direction with no send side.
         }
 
         switch action {
         case .sendReset:
-            self.abortSendSideForStopSending(code: code, in: &eventContext)
+            self.pendingWrites.finalizeAllFramesAsFailed()
+            return true
         case .sendResetAndCloseStream:
-            self.abortSendSideForStopSending(code: code, in: &eventContext)
+            self.pendingWrites.finalizeAllFramesAsFailed()
+            return true
         case .ignore(.alreadyFinished):
-            ()  // The send side finished cleanly; STOP_SENDING has nothing to stop.
+            return false  // The send side finished cleanly; STOP_SENDING has nothing to stop.
         case .ignore(.alreadyReset):
-            ()  // RESET_STREAM has already gone out.
+            return false  // RESET_STREAM has already gone out.
         }
-    }
-
-    /// Answers a STOP\_SENDING with RESET\_STREAM, dropping what was queued.
-    private mutating func abortSendSideForStopSending(
-        code: QUICApplicationErrorCode,
-        in eventContext: inout NetworkContext.EventContext
-    ) {
-        self.pendingWrites.finalizeAllFramesAsFailed()
-        self.abortOutbound(error: NetworkError(quicApplicationError: code.rawValue), in: &eventContext)
     }
 }
 
@@ -198,14 +169,14 @@ extension QUICStreamCore {
     ///     coalesced to reach it; `1` never coalesces. If there aren't enough bytes available then
     ///     and the peer hasn't yet sent FIN then `body` won't be called. Note that the when the
     ///     peer sends FIN then `body` may be called with fewer bytes than `minContiguous`.
-    ///   - withEventContext: Runs its argument with the event context. `read` calls it for each pull
-    ///     from the stack and calls `body` outside it, so `body` runs without the context held.
+    ///   - pull: Takes whatever the stack holds for the stream, or nothing. `read` calls it each time it
+    ///     needs more bytes, and calls `body` between pulls.
     ///   - body: Provided a contiguous block of bytes received from the remote peer, returning how
     ///     many of them it consumed. May be called more then once for each call to `read`.
     /// - Returns: The outcome of the read.
     mutating func read(
         minContiguous: Int,
-        withEventContext: (_ pull: (inout NetworkContext.EventContext) -> Int) -> Int,
+        pull: () -> FrameArray,
         _ body: (_ span: borrowing RawSpan) -> Int
     ) -> QUICStreamReadOutcome {
         self._needsReadVisit = false
@@ -221,7 +192,7 @@ extension QUICStreamCore {
             switch self.state.attemptRead() {
             case .proceedWithRead:
                 askedForBytes = true
-                bytesRead = withEventContext { eventContext in self.fillUndeliveredReads(in: &eventContext) }
+                bytesRead = self.fillUndeliveredReads(with: pull())
                 totalRead &+= bytesRead
 
             case .doNotRead:
@@ -286,11 +257,12 @@ extension QUICStreamCore {
         }
     }
 
-    /// Pulls whatever the stack has and holds it for the consumer.
+    /// Holds what the stack handed over for the consumer.
     ///
+    /// - Parameter pulled: What the stack handed over.
     /// - Returns: The number of bytes the stack handed over.
-    private mutating func fillUndeliveredReads(in eventContext: inout NetworkContext.EventContext) -> Int {
-        var pulled = self.receiveFromStack(in: &eventContext)
+    private mutating func fillUndeliveredReads(with pulled: consuming FrameArray) -> Int {
+        var pulled = pulled
         if pulled.isEmpty { return 0 }
 
         let bufferData: Bool
@@ -344,36 +316,6 @@ extension QUICStreamCore {
         self.undeliveredReads.add(frames: pulled)
 
         return bytesStored
-    }
-
-    private func receiveFromStack(in eventContext: inout NetworkContext.EventContext) -> FrameArray {
-        let received: FrameArray?
-
-        switch self.handle.invokeReceiveStreamData() {
-        case .proceed(let linkage, let identifier):
-            do throws(NetworkError) {
-                received = try linkage.invokeReceiveStreamData(
-                    minimumBytes: 1,
-                    maximumBytes: .max,
-                    for: identifier,
-                    in: &eventContext
-                )
-            } catch {
-                // Nothing readable: the stack reports what went wrong as a disconnect event
-                // rather than through this call.
-                received = nil
-            }
-
-        case .handleViolation:
-            received = nil  // Not attached: the stack has nothing (more) for this stream.
-        }
-
-        switch consume received {
-        case .some(let frames):
-            return frames
-        case .none:
-            return FrameArray()
-        }
     }
 
     /// Hands the held frames to `body` until it stops consuming or they run out.
@@ -487,26 +429,6 @@ extension QUICStreamCore {
 
 @available(anyAppleOS 27, *)
 extension QUICStreamCore {
-    /// How many bytes the stack will take right now, which is advisory: a write past it is buffered
-    /// rather than refused.
-    ///
-    /// Note that this returns `0` until the stack has assigned the stream its ID, which is not the
-    /// same as no room: writes may be queued before then, but flushing them is refused until the
-    /// ID arrives.
-    func writableBytes(in eventContext: inout NetworkContext.EventContext) -> Int {
-        switch self.handle.invokeSendStreamData() {
-        case .proceed(let linkage, let identifier):
-            do throws(NetworkError) {
-                return try linkage.invokeGetOutboundStreamDataRoomAvailable(for: identifier, in: &eventContext)
-            } catch {
-                return 0  // Not connected, or the stack has finished with the send side.
-            }
-
-        case .handleViolation:
-            return 0
-        }
-    }
-
     /// Queues a frame filled in place by `body`.
     ///
     /// - Parameters:
@@ -550,15 +472,16 @@ extension QUICStreamCore {
         }
     }
 
-    /// Hands buffered writes queued to the `SwiftNetwork`.
+    /// Takes the queued writes for the caller to hand to the stack.
     ///
     /// - Parameter fin: Whether to finish the send side.
+    /// - Returns: The frames to send, the last one carrying the FIN if `fin` is set, or `nil` if there
+    ///   is nothing to send.
     /// - Throws: If the send side can no longer carry what was queued, in which case the queue is
-    ///   dropped; if the stack rejected the write; or if the flush happened before the stack
-    ///   assigned the stream its ID, in which case the queue is left as it was so the flush can be
-    ///   repeated.
-    mutating func flush(fin: Bool, in eventContext: inout NetworkContext.EventContext) throws {
-        if self.pendingWrites.isEmpty && !fin { return }
+    ///   dropped; or if the flush happened before the stack assigned the stream its ID, in which case
+    ///   the queue is left as it was so the flush can be repeated.
+    mutating func flush(fin: Bool) throws -> FrameArray? {
+        if self.pendingWrites.isEmpty && !fin { return nil }
 
         // Refusals drop outbound writes unless the stream doesn't yet have an ID. Callers may
         // retry the flush once the stream gets an ID.
@@ -611,21 +534,13 @@ extension QUICStreamCore {
             throw NetworkError(streamStateViolation: refusalReason, operation: "flush")
         }
 
-        if self.pendingWrites.isEmpty && !carriesFin { return }
+        if self.pendingWrites.isEmpty && !carriesFin { return nil }
 
         if carriesFin {
             self.markFin()
         }
 
-        switch self.handle.invokeSendStreamData() {
-        case .proceed(let linkage, let identifier):
-            let outgoing = self.pendingWrites.drainArray()
-            try linkage.invokeSendStreamData(outgoing, from: identifier, in: &eventContext)
-
-        case .handleViolation(let reason):
-            self.pendingWrites.finalizeAllFramesAsFailed()
-            throw SwiftNetworkStreamHandle.violationError(operation: "invokeSendStreamData", reason: reason)
-        }
+        return self.pendingWrites.drainArray()
     }
 
     /// Sets the FIN flag on the last queued frame, or adds an empty frame.
@@ -653,40 +568,44 @@ extension QUICStreamCore {
 
 @available(anyAppleOS 27, *)
 extension QUICStreamCore {
-    /// Resets the send side of the stream.
+    /// Resets the send side of the stream, dropping what was queued.
     ///
     /// - Parameter code: The application error code to send in RESET\_STREAM.
-    mutating func sendResetStream(code: QUICApplicationErrorCode, in eventContext: inout NetworkContext.EventContext) {
+    /// - Returns: Whether to send RESET\_STREAM: the caller then aborts the stream's send side on the
+    ///   stack, with `code`.
+    mutating func sendResetStream(code: QUICApplicationErrorCode) -> Bool {
         let action: QUICStreamStateMachine.LocalResetAction
 
         do {
             action = try self.state.localReset(applicationErrorCode: code)
         } catch {
-            return  // Not connected: there is no send side on the wire to reset.
+            return false  // Not connected: there is no send side on the wire to reset.
         }
 
         switch action {
         case .sendReset:
             // RESET_STREAM abandons the stream's data, so nothing still queued is going out.
             self.pendingWrites.finalizeAllFramesAsFailed()
-            self.abortOutbound(error: NetworkError(quicApplicationError: code.rawValue), in: &eventContext)
+            return true
         case .ignore(.alreadyFinished):
-            ()  // Send side finished cleanly: RESET_STREAM would contradict the FIN.
+            return false  // Send side finished cleanly: RESET_STREAM would contradict the FIN.
         case .ignore(.alreadyReset):
-            ()  // RESET_STREAM is not sent twice.
+            return false  // RESET_STREAM is not sent twice.
         }
     }
 
-    /// Closes the receive side of the stream.
+    /// Closes the receive side of the stream, dropping what is held for the consumer.
     ///
     /// - Parameter code: The application error code to send in STOP_SENDING.
-    mutating func sendStopSending(code: QUICApplicationErrorCode, in eventContext: inout NetworkContext.EventContext) {
+    /// - Returns: Whether to send STOP\_SENDING: the caller then aborts the stream's receive side on
+    ///   the stack, with `code`.
+    mutating func sendStopSending(code: QUICApplicationErrorCode) -> Bool {
         let action: QUICStreamStateMachine.CloseReadSideAction
 
         do {
             action = try self.state.closeReadSide()
         } catch {
-            return  // Not connected: there is no receive side on the wire to stop.
+            return false  // Not connected: there is no receive side on the wire to stop.
         }
 
         switch action {
@@ -695,45 +614,25 @@ extension QUICStreamCore {
             // this call.
             self.undeliveredReads.finalizeAllFramesAsFailed()
             self.finPending = false
-            self.abortInbound(error: NetworkError(quicApplicationError: code.rawValue), in: &eventContext)
+            return true
         case .ignoreAlreadyClosed:
             // The peer already finished; STOP_SENDING has nothing to stop.
-            ()
+            return false
         case .deliverPeerResetError:
             // The peer already reset the stream; it has stopped sending.
-            ()
+            return false
         }
     }
 
-    /// Tears the stream down: closes the state machine, detaches from the stack, and finalizes
-    /// everything still held in either direction.
+    /// Tears the stream down: closes the state machine, and finalizes everything still held in
+    /// either direction. The caller disconnects the stream from the stack.
     ///
-    /// - Parameter error: The error to disconnect with, or `nil` for a clean close.
-    mutating func close(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
+    /// - Parameter error: The error the stream closes with, or `nil` for a clean close.
+    mutating func close(error: NetworkError?) {
         switch self.state.close(reason: error == nil ? .clean : .error) {
         case .close:
             ()
         case .ignoreAlreadyClosed:
-            ()
-        }
-
-        switch self.handle.invokeDisconnect() {
-        case .proceed(let linkage, let identifier):
-            linkage.invokeDisconnect(error: error, for: identifier, in: &eventContext)
-        case .ignore:
-            ()  // Never attached, or already detached.
-        }
-
-        switch self.handle.invokeDetach() {
-        case .proceed(let linkage, let identifier):
-            do throws(NetworkError) {
-                try linkage.invokeDetach(for: identifier, in: &eventContext)
-            } catch {
-                ()  // The stack has already let go of its side.
-            }
-        case .skipNotAttached:
-            ()  // The stream never reached the stack: its attach failed.
-        case .skipAlreadyDetached:
             ()
         }
 
@@ -748,31 +647,6 @@ extension QUICStreamCore {
         self.undeliveredReads.finalizeAllFramesAsFailed()
     }
 
-    private func abortInbound(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
-        switch self.handle.invokeAbortInbound() {
-        case .proceed(let linkage, let identifier):
-            do throws(NetworkError) {
-                try linkage.invokeAbortInbound(error: error, for: identifier, in: &eventContext)
-            } catch {
-                ()  // The stack has already torn the receive side down.
-            }
-        case .ignore:
-            ()  // Not attached: there is nothing to abort.
-        }
-    }
-
-    private func abortOutbound(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
-        switch self.handle.invokeAbortOutbound() {
-        case .proceed(let linkage, let identifier):
-            do throws(NetworkError) {
-                try linkage.invokeAbortOutbound(error: error, for: identifier, in: &eventContext)
-            } catch {
-                ()  // The stack has already torn the send side down.
-            }
-        case .ignore:
-            ()  // Not attached: there is nothing to abort.
-        }
-    }
 }
 
 #if DEBUG

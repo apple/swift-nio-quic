@@ -33,6 +33,9 @@ struct QUICStreamTransportState: ~Copyable {
     @usableFromInline
     var core: QUICStreamCore
 
+    /// How the stream reaches `SwiftNetwork`'s protocol stack, once it has attached.
+    var swiftNetworkStream: SwiftNetworkStreamHandle
+
     /// Pending events for this slot for `SwiftNetwork`.
     var eventManager: ProtocolEventManager
 
@@ -81,6 +84,7 @@ struct QUICStreamTransportState: ~Copyable {
         self.resetCode = nil
         self.stopSendingCode = nil
         self.core = consume core
+        self.swiftNetworkStream = SwiftNetworkStreamHandle()
         self.eventManager = ProtocolEventManager()
         self.flowIdentifier = InstanceIdentifier()
         self._isBorrowed = false

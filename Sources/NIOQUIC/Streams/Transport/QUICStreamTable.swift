@@ -266,7 +266,7 @@ extension QUICStreamTable where Consumer: ~Copyable {
         guard let transport = self._transportStates.pointer(for: handle) else {
             preconditionFailure("slot for \(handle) was recycled while its flow was attaching")
         }
-        transport.pointee.core.attach(identifier: identifier, linkage: linkage)
+        transport.pointee.swiftNetworkStream.attach(linkage: linkage, identifier: identifier)
         transport.pointee.flowIdentifier = linkage.identifier
         assert(self._byFlowIdentifier[linkage.identifier] == nil)  // A flow attaches to at most one stream.
         self._byFlowIdentifier[linkage.identifier] = handle
@@ -360,7 +360,7 @@ extension QUICStreamTable where Consumer: ~Copyable {
         let id: QUICStreamID?
         if let known = transport.pointee.core.id {
             id = known
-        } else if let rawID = transport.pointee.core.metadata(in: &eventContext)?.streamID {
+        } else if let rawID = self.metadata(of: transport, in: &eventContext)?.streamID {
             id = QUICStreamID(rawValue: rawID)
         } else {
             id = nil
@@ -402,7 +402,9 @@ extension QUICStreamTable where Consumer: ~Copyable {
     ) {
         guard let transport = self._transportStates.pointer(for: handle) else { return }
 
-        transport.pointee.core.receiveStopSending(code: code, in: &eventContext)
+        if transport.pointee.core.receiveStopSending(code: code) {
+            self.abortOutbound(of: transport, error: NetworkError(quicApplicationError: code.rawValue), in: &eventContext)
+        }
         transport.pointee.stopSendingCode = code
 
         self._markReady(handle: handle, transport: transport, events: .stopSending)
@@ -611,7 +613,8 @@ extension QUICStreamTable where Consumer: ~Copyable {
 
         // Close in case it isn't already (close is idempotent).
         let error = transport.pointee.disconnectError
-        transport.pointee.core.close(error: error, in: &eventContext)
+        transport.pointee.core.close(error: error)
+        Self.disconnectAndDetach(&transport.pointee.swiftNetworkStream, error: error, in: &eventContext)
         self.unregisterEventManager(of: &transport.pointee, in: &eventContext)
 
         self._transportStates.removeValue(for: handle)
@@ -655,7 +658,8 @@ extension QUICStreamTable where Consumer: ~Copyable {
     /// Closes and vacates every remaining slot, without a visit.
     private func forceCloseAll(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
         self.removeAllSlots { transport in
-            transport.core.close(error: error, in: &eventContext)
+            transport.core.close(error: error)
+            Self.disconnectAndDetach(&transport.swiftNetworkStream, error: error, in: &eventContext)
             self.unregisterEventManager(of: &transport, in: &eventContext)
         }
     }
@@ -663,7 +667,7 @@ extension QUICStreamTable where Consumer: ~Copyable {
     /// Vacates every remaining slot without touching the stack.
     ///
     /// Used only from `deinit`, which has no event context, so unlike `forceCloseAll(error:in:)`
-    /// this doesn't call `core.close(error:in:)`. Only slots that never reached the stack are
+    /// this doesn't disconnect the streams from the stack. Only slots that never reached the stack are
     /// expected by then: a stream still attached means `closeAll` never ran, and its registered
     /// event manager traps.
     private func vacateAllSlots() {
@@ -713,16 +717,27 @@ extension QUICStreamTable where Consumer: ~Copyable {
     ) -> QUICStreamReadOutcome {
         transport.pointee.core.read(
             minContiguous: minContiguous,
-            withEventContext: { pull in self.withEventContext(pull) },
+            pull: {
+                var pulled = FrameArray()
+                self.withEventContext { eventContext in
+                    pulled = self.receiveStreamData(of: transport, in: &eventContext)
+                }
+                return pulled
+            },
             body
         )
     }
 
-    /// How many bytes the stream `transport` belongs to will accept right now.
+    /// How many bytes the stream `transport` belongs to will accept right now, which is advisory: a
+    /// write past it is buffered rather than refused.
+    ///
+    /// Note that this returns `0` until the stack has assigned the stream its ID, which is not the
+    /// same as no room: writes may be queued before then, but flushing them is refused until the ID
+    /// arrives.
     @usableFromInline
     func writableBytes(_ transport: UnsafeMutablePointer<QUICStreamTransportState>) -> Int {
         self.withEventContext { eventContext in
-            transport.pointee.core.writableBytes(in: &eventContext)
+            self.outboundRoomAvailable(of: transport, in: &eventContext)
         }
     }
 
@@ -730,7 +745,12 @@ extension QUICStreamTable where Consumer: ~Copyable {
     @usableFromInline
     func flush(_ transport: UnsafeMutablePointer<QUICStreamTransportState>, fin: Bool) throws {
         try self.withEventContext { eventContext in
-            try transport.pointee.core.flush(fin: fin, in: &eventContext)
+            switch try transport.pointee.core.flush(fin: fin) {
+            case .some(let outgoing):
+                try self.sendStreamData(outgoing, of: transport, in: &eventContext)
+            case .none:
+                ()
+            }
         }
     }
 
@@ -738,7 +758,13 @@ extension QUICStreamTable where Consumer: ~Copyable {
     @usableFromInline
     func sendResetStream(_ transport: UnsafeMutablePointer<QUICStreamTransportState>, code: QUICApplicationErrorCode) {
         self.withEventContext { eventContext in
-            transport.pointee.core.sendResetStream(code: code, in: &eventContext)
+            if transport.pointee.core.sendResetStream(code: code) {
+                self.abortOutbound(
+                    of: transport,
+                    error: NetworkError(quicApplicationError: code.rawValue),
+                    in: &eventContext
+                )
+            }
         }
     }
 
@@ -746,7 +772,174 @@ extension QUICStreamTable where Consumer: ~Copyable {
     @usableFromInline
     func sendStopSending(_ transport: UnsafeMutablePointer<QUICStreamTransportState>, code: QUICApplicationErrorCode) {
         self.withEventContext { eventContext in
-            transport.pointee.core.sendStopSending(code: code, in: &eventContext)
+            if transport.pointee.core.sendStopSending(code: code) {
+                self.abortInbound(
+                    of: transport,
+                    error: NetworkError(quicApplicationError: code.rawValue),
+                    in: &eventContext
+                )
+            }
+        }
+    }
+}
+
+// MARK: - SwiftNetwork stream calls
+
+/// The calls into `SwiftNetwork` for a slot's stream.
+///
+/// Each takes the action from the stream's `SwiftNetworkStreamHandle` first, which ends the access to
+/// the handle, and only then calls the linkage: the call can deliver the stream's events
+/// synchronously, which re-enter the table. See `SwiftNetworkStreamHandle`.
+@available(anyAppleOS 27, *)
+extension QUICStreamTable where Consumer: ~Copyable {
+    /// The stack's metadata for the stream, or `nil` if it isn't attached.
+    private func metadata(
+        of transport: UnsafeMutablePointer<QUICStreamTransportState>,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> ProtocolMetadata<QUICProtocol>? {
+        switch transport.pointee.swiftNetworkStream.invokeGetMetadata() {
+        case .proceed(let linkage, let identifier):
+            return linkage.invokeGetMetadata(for: identifier, in: &eventContext) as ProtocolMetadata<QUICProtocol>?
+        case .ignore:
+            return nil
+        }
+    }
+
+    /// Takes whatever the stack holds for the stream, or nothing.
+    private func receiveStreamData(
+        of transport: UnsafeMutablePointer<QUICStreamTransportState>,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> FrameArray {
+        let received: FrameArray?
+
+        switch transport.pointee.swiftNetworkStream.invokeReceiveStreamData() {
+        case .proceed(let linkage, let identifier):
+            do throws(NetworkError) {
+                received = try linkage.invokeReceiveStreamData(
+                    minimumBytes: 1,
+                    maximumBytes: .max,
+                    for: identifier,
+                    in: &eventContext
+                )
+            } catch {
+                // Nothing readable: the stack reports what went wrong as a disconnect event
+                // rather than through this call.
+                received = nil
+            }
+
+        case .handleViolation:
+            received = nil  // Not attached: the stack has nothing (more) for this stream.
+        }
+
+        switch consume received {
+        case .some(let frames):
+            return frames
+        case .none:
+            return FrameArray()
+        }
+    }
+
+    /// How many bytes the stack takes for the stream right now.
+    private func outboundRoomAvailable(
+        of transport: UnsafeMutablePointer<QUICStreamTransportState>,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Int {
+        switch transport.pointee.swiftNetworkStream.invokeSendStreamData() {
+        case .proceed(let linkage, let identifier):
+            do throws(NetworkError) {
+                return try linkage.invokeGetOutboundStreamDataRoomAvailable(for: identifier, in: &eventContext)
+            } catch {
+                return 0  // Not connected, or the stack has finished with the send side.
+            }
+
+        case .handleViolation:
+            return 0
+        }
+    }
+
+    /// Hands `frames` to the stack for the stream.
+    ///
+    /// - Throws: If the stack rejected them, or if the stream isn't attached, in which case the
+    ///   frames are finalized as failed.
+    private func sendStreamData(
+        _ frames: consuming FrameArray,
+        of transport: UnsafeMutablePointer<QUICStreamTransportState>,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws {
+        switch transport.pointee.swiftNetworkStream.invokeSendStreamData() {
+        case .proceed(let linkage, let identifier):
+            try linkage.invokeSendStreamData(frames, from: identifier, in: &eventContext)
+
+        case .handleViolation(let reason):
+            frames.finalizeAllFramesAsFailed()
+            throw SwiftNetworkStreamHandle.violationError(operation: "invokeSendStreamData", reason: reason)
+        }
+    }
+
+    /// Aborts the stream's receive side on the stack, which sends STOP\_SENDING.
+    private func abortInbound(
+        of transport: UnsafeMutablePointer<QUICStreamTransportState>,
+        error: NetworkError?,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        switch transport.pointee.swiftNetworkStream.invokeAbortInbound() {
+        case .proceed(let linkage, let identifier):
+            do throws(NetworkError) {
+                try linkage.invokeAbortInbound(error: error, for: identifier, in: &eventContext)
+            } catch {
+                ()  // The stack has already torn the receive side down.
+            }
+        case .ignore:
+            ()  // Not attached: there is nothing to abort.
+        }
+    }
+
+    /// Aborts the stream's send side on the stack, which sends RESET\_STREAM.
+    private func abortOutbound(
+        of transport: UnsafeMutablePointer<QUICStreamTransportState>,
+        error: NetworkError?,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        switch transport.pointee.swiftNetworkStream.invokeAbortOutbound() {
+        case .proceed(let linkage, let identifier):
+            do throws(NetworkError) {
+                try linkage.invokeAbortOutbound(error: error, for: identifier, in: &eventContext)
+            } catch {
+                ()  // The stack has already torn the send side down.
+            }
+        case .ignore:
+            ()  // Not attached: there is nothing to abort.
+        }
+    }
+
+    /// Disconnects the stream from the stack and detaches it.
+    ///
+    /// Only for a stream no event can reach any more: its slot is out of the table's indexes.
+    ///
+    /// - Parameter error: The error to disconnect with, or `nil` for a clean close.
+    private static func disconnectAndDetach(
+        _ stream: inout SwiftNetworkStreamHandle,
+        error: NetworkError?,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        switch stream.invokeDisconnect() {
+        case .proceed(let linkage, let identifier):
+            linkage.invokeDisconnect(error: error, for: identifier, in: &eventContext)
+        case .ignore:
+            ()  // Never attached, or already detached.
+        }
+
+        switch stream.invokeDetach() {
+        case .proceed(let linkage, let identifier):
+            do throws(NetworkError) {
+                try linkage.invokeDetach(for: identifier, in: &eventContext)
+            } catch {
+                ()  // The stack has already let go of its side.
+            }
+        case .skipNotAttached:
+            ()  // The stream never reached the stack: its attach failed.
+        case .skipAlreadyDetached:
+            ()
         }
     }
 }
