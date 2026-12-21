@@ -37,6 +37,10 @@ extension QUICStreamTable where Consumer: ~Copyable {
         }
 
         if self.isClosed { throw QUICError.invalidStreamState }
+
+        if let driver = self.standalone {
+            return try self.standaloneOpen(type, state: state, on: driver)
+        }
         guard let opener = self.opener else { throw QUICError.invalidStreamState }
 
         let handle = self.insertSlot(id: nil, state: consume state)

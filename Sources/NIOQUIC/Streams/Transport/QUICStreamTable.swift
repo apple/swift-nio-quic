@@ -99,19 +99,53 @@ final class QUICStreamTable<Consumer: QUICStreamConsumer & ~Copyable> {
     /// The role of the local peer.
     let role: Role
 
+    /// The `SwiftNetwork` protocol stack the streams run on, when they do.
+    struct SwiftNetworkBacking {
+        /// Context for the `SwiftNetwork` stack.
+        let context: NetworkContext
+
+        /// The connection's queued callouts. The table's operations acquire the context through it.
+        let callouts: QUICCallouts
+
+        /// The instance the table's operations enter the stack as.
+        ///
+        /// Registered for the table's lifetime, and retired by ``retireAnchor()``, which must run
+        /// before the table is released: the anchor's event manager traps on deinit otherwise.
+        let anchor: EventContextAnchor
+    }
+
+    /// The `SwiftNetwork` protocol stack, or `nil` if the streams run on a `StandaloneQUICConnection`.
+    private let swiftNetwork: SwiftNetworkBacking?
+
+    /// The driver whose `StandaloneQUICConnection` the streams run on, or `nil` if they run on the
+    /// `SwiftNetwork` protocol stack or the table has closed. ``retireAnchor()`` drops it, which
+    /// breaks the cycle with the driver.
+    var standalone: StandaloneQUICDriver<Consumer>?
+
+    /// Whether a table on a `StandaloneQUICConnection` has closed.
+    var standaloneClosed: Bool
+
+    /// The streams of a table on a `StandaloneQUICConnection`, by the flow the connection's events
+    /// name.
+    var _byStandaloneFlow: [StandaloneFlowID: QUICStreamHandle]
+
     /// Context for the `SwiftNetwork` stack.
-    let context: NetworkContext
+    ///
+    /// - Precondition: The streams run on the `SwiftNetwork` protocol stack.
+    var context: NetworkContext { self.swiftNetwork!.context }
 
     /// The connection's queued callouts. The table's operations acquire the context through it.
-    let callouts: QUICCallouts
+    ///
+    /// - Precondition: The streams run on the `SwiftNetwork` protocol stack.
+    var callouts: QUICCallouts { self.swiftNetwork!.callouts }
 
     /// The instance the table's operations enter the stack as.
     ///
-    /// Registered for the table's lifetime, and retired by ``retireAnchor()``, which must run
-    /// before the table is released: the anchor's event manager traps on deinit otherwise.
-    let anchor: EventContextAnchor
+    /// - Precondition: The streams run on the `SwiftNetwork` protocol stack.
+    var anchor: EventContextAnchor { self.swiftNetwork!.anchor }
 
-    /// Creates a table. Must be called with no event context held: it registers the table's anchor.
+    /// Creates a table on the `SwiftNetwork` protocol stack. Must be called with no event context
+    /// held: it registers the table's anchor.
     init(role: Role, context: NetworkContext, callouts: QUICCallouts) {
         self._transportStates = QUICStreamSlots()
         self._consumerStates = QUICStreamConsumerStates()
@@ -126,9 +160,35 @@ final class QUICStreamTable<Consumer: QUICStreamConsumer & ~Copyable> {
         self.inReadLoop = false
         self.outOfBandDrainRequested = false
         self.role = role
-        self.context = context
-        self.callouts = callouts
-        self.anchor = EventContextAnchor(context: context)
+        self.swiftNetwork = SwiftNetworkBacking(
+            context: context,
+            callouts: callouts,
+            anchor: EventContextAnchor(context: context)
+        )
+        self.standalone = nil
+        self.standaloneClosed = false
+        self._byStandaloneFlow = [:]
+    }
+
+    /// Creates a table whose streams run on `driver`'s `StandaloneQUICConnection`.
+    init(role: Role, driver: StandaloneQUICDriver<Consumer>) {
+        self._transportStates = QUICStreamSlots()
+        self._consumerStates = QUICStreamConsumerStates()
+        self._ready = []
+        self._needsState = []
+        self._byID = QUICStreamIDDictionary()
+        self._byFlowIdentifier = [:]
+        self._pendingAttachIdentifier = InstanceIdentifier()
+        self._pendingAttachLinkage = nil
+        self._outputPending = false
+        self.opener = nil
+        self.inReadLoop = false
+        self.outOfBandDrainRequested = false
+        self.role = role
+        self.swiftNetwork = nil
+        self.standalone = driver
+        self.standaloneClosed = false
+        self._byStandaloneFlow = [:]
     }
 
     deinit {
@@ -154,7 +214,10 @@ final class QUICStreamTable<Consumer: QUICStreamConsumer & ~Copyable> {
 
     /// Whether the table has closed: its anchor is retired, and it takes no new streams.
     var isClosed: Bool {
-        self.anchor.identifier.isNone
+        if let swiftNetwork = self.swiftNetwork {
+            return swiftNetwork.anchor.identifier.isNone
+        }
+        return self.standaloneClosed
     }
 }
 
@@ -474,8 +537,12 @@ extension QUICStreamTable where Consumer: ~Copyable {
         }
 
         self.drain(into: &consumer)
-        self.withEventContext { eventContext in
-            self.forceCloseAll(error: disconnect, in: &eventContext)
+        if let driver = self.standalone {
+            self.standaloneForceCloseAll(error: disconnect, on: driver)
+        } else if self.swiftNetwork != nil {
+            self.withEventContext { eventContext in
+                self.forceCloseAll(error: disconnect, in: &eventContext)
+            }
         }
         self.retireAnchor()
         // Closed first, and with nothing held: the states' deinits are consumer code, and an `open`
@@ -581,8 +648,12 @@ extension QUICStreamTable where Consumer: ~Copyable {
     /// state for the stream only once that acquisition has ended.
     func vacateSlot(_ handle: QUICStreamHandle) {
         let state = self.takeConsumerState(for: handle)
-        self.withEventContext { eventContext in
-            self._remove(handle: handle, in: &eventContext)
+        if let driver = self.standalone {
+            self.standaloneRemove(handle: handle, on: driver)
+        } else {
+            self.withEventContext { eventContext in
+                self._remove(handle: handle, in: &eventContext)
+            }
         }
         // Only now, with nothing held: the state's deinit is consumer code.
         _ = consume state
@@ -642,10 +713,11 @@ extension QUICStreamTable where Consumer: ~Copyable {
     /// Shared by `forceCloseAll(error:in:)` (detaches from the stack) and `vacateAllSlots()`
     /// (doesn't) so a future field added to one of these bulk-teardown paths isn't forgotten in
     /// the other. Consumer states are the caller's to release.
-    fileprivate func removeAllSlots(perSlot: (inout QUICStreamTransportState) -> Void) {
+    func removeAllSlots(perSlot: (inout QUICStreamTransportState) -> Void) {
         // First, so no event resolves a stream while `removeAll` has the slots: closing a stream
         // can deliver its events synchronously.
         self._byFlowIdentifier.removeAll()
+        self._byStandaloneFlow.removeAll()
         self._transportStates.removeAll { transport in
             var transport = consume transport
             perSlot(&transport)
@@ -695,7 +767,13 @@ extension QUICStreamTable where Consumer: ~Copyable {
     /// Retires the table's anchor, after which its operations can't acquire the event context.
     /// Idempotent.
     func retireAnchor() {
-        self.anchor.retire(through: self.callouts)
+        if let swiftNetwork = self.swiftNetwork {
+            swiftNetwork.anchor.retire(through: swiftNetwork.callouts)
+        } else {
+            self.standaloneClosed = true
+            // Breaks the cycle with the driver.
+            self.standalone = nil
+        }
     }
 }
 
@@ -715,7 +793,10 @@ extension QUICStreamTable where Consumer: ~Copyable {
         minContiguous: Int,
         _ body: (_ span: borrowing RawSpan) -> Int
     ) -> QUICStreamReadOutcome {
-        transport.pointee.core.read(
+        if let driver = self.standalone {
+            return self.standaloneRead(transport, minContiguous: minContiguous, on: driver, body)
+        }
+        return transport.pointee.core.read(
             minContiguous: minContiguous,
             pull: {
                 var pulled = FrameArray()
@@ -736,7 +817,10 @@ extension QUICStreamTable where Consumer: ~Copyable {
     /// arrives.
     @usableFromInline
     func writableBytes(_ transport: UnsafeMutablePointer<QUICStreamTransportState>) -> Int {
-        self.withEventContext { eventContext in
+        if let driver = self.standalone {
+            return self.standaloneWritableBytes(transport, on: driver)
+        }
+        return self.withEventContext { eventContext in
             self.outboundRoomAvailable(of: transport, in: &eventContext)
         }
     }
@@ -744,6 +828,10 @@ extension QUICStreamTable where Consumer: ~Copyable {
     /// Writes the queued data of the stream `transport` belongs to.
     @usableFromInline
     func flush(_ transport: UnsafeMutablePointer<QUICStreamTransportState>, fin: Bool) throws {
+        if let driver = self.standalone {
+            try self.standaloneFlush(transport, fin: fin, on: driver)
+            return
+        }
         try self.withEventContext { eventContext in
             switch try transport.pointee.core.flush(fin: fin) {
             case .some(let outgoing):
@@ -757,6 +845,10 @@ extension QUICStreamTable where Consumer: ~Copyable {
     /// Resets the send side of the stream `transport` belongs to.
     @usableFromInline
     func sendResetStream(_ transport: UnsafeMutablePointer<QUICStreamTransportState>, code: QUICApplicationErrorCode) {
+        if let driver = self.standalone {
+            self.standaloneSendResetStream(transport, code: code, on: driver)
+            return
+        }
         self.withEventContext { eventContext in
             if transport.pointee.core.sendResetStream(code: code) {
                 self.abortOutbound(
@@ -771,6 +863,10 @@ extension QUICStreamTable where Consumer: ~Copyable {
     /// Closes the receive side of the stream `transport` belongs to.
     @usableFromInline
     func sendStopSending(_ transport: UnsafeMutablePointer<QUICStreamTransportState>, code: QUICApplicationErrorCode) {
+        if let driver = self.standalone {
+            self.standaloneSendStopSending(transport, code: code, on: driver)
+            return
+        }
         self.withEventContext { eventContext in
             if transport.pointee.core.sendStopSending(code: code) {
                 self.abortInbound(

@@ -22,8 +22,8 @@ import Testing
 @Suite(.timeLimit(.minutes(5)))
 struct StreamTableTests {
     @available(anyAppleOS 27, *)
-    @Test
-    func testHTTP09Requests() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testHTTP09Requests(drivers: DriverPairing) async throws {
         let requestCount = 8
         let recording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
@@ -31,6 +31,7 @@ struct StreamTableTests {
         let payloads = (0..<requestCount).map { ByteBuffer(string: "GET /quic-\($0)") }
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: EchoConsumer(failures: failures)
         ) { pair in
@@ -56,14 +57,15 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testManyHTTP09RequestStreams() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testManyHTTP09RequestStreams(drivers: DriverPairing) async throws {
         let streamCount = 2000
         let request = ByteBuffer(string: "GET /quic")
         let recording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RequestOnOpenConsumer(request: request, recording: recording, failures: failures),
             server: EchoConsumer(failures: failures)
         ) { pair in
@@ -84,8 +86,8 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testHTTP09Streaming() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testHTTP09Streaming(drivers: DriverPairing) async throws {
         let requestCount = 4
         let chunkSize = 1024 * 1024 / 10
         let chunkCount = 10
@@ -95,6 +97,7 @@ struct StreamTableTests {
         let failures = NIOLockedValueBox<[String]>([])
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: StreamingConsumer(chunkSize: chunkSize, chunkCount: chunkCount, failures: failures)
         ) { pair in
@@ -113,8 +116,8 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testHTTP09ManyStreamsStreaming() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testHTTP09ManyStreamsStreaming(drivers: DriverPairing) async throws {
         let requestCount = 2000
         let chunkSize = 32
         let chunkCount = 5
@@ -125,6 +128,7 @@ struct StreamTableTests {
 
         try await withConsumerPair(
             initialMaxStreamsBidi: requestCount,
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: StreamingConsumer(chunkSize: chunkSize, chunkCount: chunkCount, failures: failures)
         ) { pair in
@@ -143,8 +147,8 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testConnectionError() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testConnectionError(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
         let serverConnection = NIOLockedValueBox<QUICStreamConnection<EchoConsumer>?>(nil)
         let captureConnection: @Sendable (QUICStreamConnection<EchoConsumer>) -> Void = { connection in
@@ -152,6 +156,7 @@ struct StreamTableTests {
         }
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: EchoConsumer(),
             onServerConnection: captureConnection
@@ -181,12 +186,13 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testResetStream() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testResetStream(drivers: DriverPairing) async throws {
         let code = QUICApplicationErrorCode(42)!
         let recording = StreamRecording()
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: CallbackConsumer(makeState: { false }) { visit in
                 var visit = visit
@@ -209,11 +215,12 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testResetStreamRaceCondition() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testResetStreamRaceCondition(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: CallbackConsumer(makeState: { false }) { visit in
                 var visit = visit
@@ -237,12 +244,13 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testStopSending() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testStopSending(drivers: DriverPairing) async throws {
         let code = QUICApplicationErrorCode(10)!
         let recording = StreamRecording()
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: CallbackConsumer(makeState: { false }) { visit in
                 var visit = visit
@@ -265,12 +273,13 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testClientInitiatedUnidirectionalStreamStopSending() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testClientInitiatedUnidirectionalStreamStopSending(drivers: DriverPairing) async throws {
         let code = QUICApplicationErrorCode(10)!
         let recording = StreamRecording()
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: CallbackConsumer(makeState: { false }) { visit in
                 var visit = visit
@@ -294,13 +303,14 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testServerInitiatedUnidirectionalStreamStopSending() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testServerInitiatedUnidirectionalStreamStopSending(drivers: DriverPairing) async throws {
         let code = QUICApplicationErrorCode(10)!
         let serverRecording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
 
         try await withConsumerPair(
+            drivers: drivers,
             client: CallbackConsumer(makeState: { false }) { visit in
                 var visit = visit
                 visit.withStream { stream, hasStopped in
@@ -336,8 +346,8 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testStopSendingOnlyHalfClosesInput() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testStopSendingOnlyHalfClosesInput(drivers: DriverPairing) async throws {
         let serverRecording = StreamRecording()
 
         var buffer = ByteBuffer(string: "GET /quic")
@@ -345,6 +355,7 @@ struct StreamTableTests {
         let expected = buffer
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: StreamRecording()),
             server: RecordConsumer(recording: serverRecording)
         ) { pair in
@@ -369,12 +380,13 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testResetStreamOnlyHalfClosesOutput() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testResetStreamOnlyHalfClosesOutput(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: CallbackConsumer(makeState: { false }) { visit in
                 var visit = visit
@@ -409,12 +421,13 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testReceivedStopSendingHalfClosesOutput() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testReceivedStopSendingHalfClosesOutput(drivers: DriverPairing) async throws {
         let code = QUICApplicationErrorCode(10)!
         let recording = StreamRecording()
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: CallbackConsumer(makeState: { false }) { visit in
                 var visit = visit
@@ -441,8 +454,8 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testShutdownForcefully() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testShutdownForcefully(drivers: DriverPairing) async throws {
         final class CountedState {
             let counter: Counter
 
@@ -460,6 +473,7 @@ struct StreamTableTests {
         let recording = StreamRecording()
 
         try await withConsumerPair(
+            drivers: drivers,
             client: CallbackConsumer(makeState: { CountedState(counter: counter) }) { visit in
                 var visit = visit
                 recording.record(StreamRecording.Visit(&visit))
@@ -495,8 +509,8 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func testCloseInput() async throws {
+    @Test(arguments: DriverPairing.all)
+    func testCloseInput(drivers: DriverPairing) async throws {
         /// The server's per-stream state: the request so far, and whether it has responded.
         struct Request {
             var bytes = ByteBuffer()
@@ -512,6 +526,7 @@ struct StreamTableTests {
 
         try await withConsumerPair(
             // Reads the response, then closes its output: the server only finishes after that FIN.
+            drivers: drivers,
             client: CallbackConsumer(makeState: { ByteBuffer() }) { visit in
                 var visit = visit
                 visit.withStream { stream, buffer in
@@ -586,8 +601,8 @@ struct StreamTableTests {
     // MARK: - Table specific tests
 
     @available(anyAppleOS 27, *)
-    @Test
-    func manyConcurrentStreamsKeepTheirOwnState() async throws {
+    @Test(arguments: DriverPairing.all)
+    func manyConcurrentStreamsKeepTheirOwnState(drivers: DriverPairing) async throws {
         let streamCount = 2000
         let recording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
@@ -596,6 +611,7 @@ struct StreamTableTests {
 
         try await withConsumerPair(
             initialMaxStreamsBidi: streamCount,
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: EchoConsumer(failures: failures)
         ) { pair in
@@ -613,12 +629,13 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func inboundStreamReachesTheConsumer() async throws {
+    @Test(arguments: DriverPairing.all)
+    func inboundStreamReachesTheConsumer(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: OpeningConsumer(
                 type: .serverInitiatedBidirectional,
@@ -651,12 +668,13 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func unidirectionalStreamIsSendOnlyAtTheOpener() async throws {
+    @Test(arguments: DriverPairing.all)
+    func unidirectionalStreamIsSendOnlyAtTheOpener(drivers: DriverPairing) async throws {
         let clientRecording = StreamRecording()
         let serverRecording = StreamRecording()
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: clientRecording),
             server: RecordConsumer(recording: serverRecording)
         ) { pair in
@@ -683,9 +701,10 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func clientCannotOpenAServerInitiatedStream() async throws {
+    @Test(arguments: DriverPairing.all)
+    func clientCannotOpenAServerInitiatedStream(drivers: DriverPairing) async throws {
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: StreamRecording()),
             server: EchoConsumer()
         ) { pair in
@@ -704,12 +723,13 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func largePayloadArrives() async throws {
+    @Test(arguments: DriverPairing.all)
+    func largePayloadArrives(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: EchoConsumer(failures: failures)
         ) { pair in
@@ -727,9 +747,10 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func closedConnectionCannotOpenStreams() async throws {
+    @Test(arguments: DriverPairing.all)
+    func closedConnectionCannotOpenStreams(drivers: DriverPairing) async throws {
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: StreamRecording()),
             server: EchoConsumer()
         ) { pair in
@@ -750,11 +771,12 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func forceCloseClosesEveryStream() async throws {
+    @Test(arguments: DriverPairing.all)
+    func forceCloseClosesEveryStream(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: EchoConsumer()
         ) { pair in
@@ -786,13 +808,14 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func creditBlockedStreamIsOpenedOnlyOnceItHasAnID() async throws {
+    @Test(arguments: DriverPairing.all)
+    func creditBlockedStreamIsOpenedOnlyOnceItHasAnID(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
 
         try await withConsumerPair(
             initialMaxStreamsBidi: 2,
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: EchoConsumer(failures: failures)
         ) { pair in
@@ -852,13 +875,14 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func idleTimeoutClosesEveryStream() async throws {
+    @Test(arguments: DriverPairing.all)
+    func idleTimeoutClosesEveryStream(drivers: DriverPairing) async throws {
         let streamCount = 2
         let recording = StreamRecording()
 
         try await withConsumerPair(
             maxIdleTimeout: .seconds(1),
+            drivers: drivers,
             client: RecordConsumer(recording: recording),
             server: EchoConsumer()
         ) { pair in
@@ -879,8 +903,8 @@ struct StreamTableTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func localConnectionCloseReachesThePeersConsumer() async throws {
+    @Test(arguments: DriverPairing.all)
+    func localConnectionCloseReachesThePeersConsumer(drivers: DriverPairing) async throws {
         /// Records every visit and reports the one which reads the request.
         struct RequestSignallingConsumer: QUICStreamConsumer {
             typealias StreamState = ByteBuffer
@@ -911,6 +935,7 @@ struct StreamTableTests {
         let serverReadRequest = makePromise(of: Void.self, timeout: .seconds(10))
 
         try await withConsumerPair(
+            drivers: drivers,
             client: RecordConsumer(recording: StreamRecording()),
             server: RequestSignallingConsumer(
                 request: request,
@@ -940,8 +965,19 @@ struct StreamTableTests {
     // MARK: - Draining
 
     @available(anyAppleOS 27, *)
-    @Test
-    func streamOpenedFromChannelReadCompleteIsVisitedWithoutAnotherDatagram() async throws {
+    @Test(arguments: DriverPairing.all)
+    func streamOpenedFromChannelReadCompleteIsVisitedWithoutAnotherDatagram(drivers: DriverPairing) async throws {
+        try await withKnownIssue("The standalone driver sends no datagrams yet (PR 2.1)") {
+            try await Self.streamOpenedFromChannelReadCompleteIsVisitedWithoutAnotherDatagram(drivers: drivers)
+        } when: {
+            drivers.involvesStandalone
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    private static func streamOpenedFromChannelReadCompleteIsVisitedWithoutAnotherDatagram(
+        drivers: DriverPairing
+    ) async throws {
         let opened = NIOLockedValueBox(Set<QUICStreamHandle>())
         let echoed = makePromise(of: Void.self, timeout: .seconds(10))
         let visitedInTime = makePromise(of: Bool.self, timeout: .seconds(10))
@@ -951,6 +987,7 @@ struct StreamTableTests {
         }
 
         try await withConsumerPair(
+            drivers: drivers,
             client: CallbackConsumer(makeState: { ByteBuffer() }) { visit in
                 var visit = visit
                 if visit.events.contains(.opened) {

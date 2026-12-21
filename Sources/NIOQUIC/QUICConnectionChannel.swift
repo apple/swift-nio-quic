@@ -72,7 +72,19 @@ final class QUICConnectionChannel<Consumer: QUICStreamConsumer & ~Copyable>: @un
         switch self._connection {
         case .live:
             return .swiftNetwork
+        case .standalone:
+            return .standalone
         case .test:
+            return nil
+        }
+    }
+
+    /// The standalone driver behind the channel, if it has one.
+    var _forTesting_standaloneDriver: StandaloneQUICDriver<Consumer>? {
+        switch self._connection {
+        case .standalone(let driver):
+            return driver
+        case .live, .test:
             return nil
         }
     }
@@ -184,6 +196,8 @@ final class QUICConnectionChannel<Consumer: QUICStreamConsumer & ~Copyable>: @un
 
         switch connection {
         case .live(let connection):
+            connection.setDriver(self)
+        case .standalone(let connection):
             connection.setDriver(self)
         case .test:
             ()
@@ -1031,7 +1045,14 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
         }
 
         // Done producing data: exit read loop (which also flushes outbound data.)
-        self._connection.withLiveOnly { $0.exitReadLoop() }
+        switch self._connection {
+        case .live(let connection):
+            connection.exitReadLoop()
+        case .standalone(let connection):
+            connection.exitReadLoop()
+        case .test:
+            ()
+        }
         // Stream initializers may produce output; reconcile any pending events again.
         self.drainAndReconcileLifecycle()
     }
@@ -1093,7 +1114,8 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
                 promise.fail(error)
             }
 
-        case .test:
+        case .standalone, .test:
+            // A standalone connection serves streams through its stream table only, so far.
             promise.fail(ChannelError.operationUnsupported)
         }
 
