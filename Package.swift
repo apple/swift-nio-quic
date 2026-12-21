@@ -56,7 +56,8 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-nio-quic-helpers.git", .upToNextMinor(from: "0.1.3")),
         .package(
             url: "https://github.com/apple/swift-network-evolution",
-            .upToNextMinor(from: "0.9.0"),
+            // The standalone QUIC fixes (#437), not in a release yet.
+            revision: "aaf5ffbcef60806417fce21e00d2aa8fa8f31db9",
             traits: swiftNetworkTraits
         ),
         .package(url: "https://github.com/apple/swift-tls", .upToNextMinor(from: "0.2.0")),

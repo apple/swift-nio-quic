@@ -211,8 +211,11 @@ enum QUICCallout {
         case .connection(let connection, let callout):
             connection.run(callout)
         case .setKeepalive(let metadata, let seconds):
+            // SwiftNetwork takes a duration, and `nil` for its default interval, which the whole
+            // seconds stood for as `UInt16.max`. Zero still turns keepalives off.
+            let interval: NetworkDuration? = seconds == UInt16.max ? nil : .seconds(seconds)
             callouts.callFramework {
-                metadata.setKeepalive(keepAlive: seconds)
+                metadata.setKeepalive(keepAlive: interval)
             }
         }
     }
