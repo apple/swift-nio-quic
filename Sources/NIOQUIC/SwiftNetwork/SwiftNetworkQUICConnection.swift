@@ -1413,6 +1413,20 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
             return
         }
 
+        // A connection using a stream table has no stream handler that sets the keep-alive interval once
+        // it connects, so the flow handler carries it (see `init`) and it's set here.
+        if self.streamTable != nil, let newFlowHandler = self.connectionNewFlowHandler,
+            let keepAliveInterval = newFlowHandler.keepAliveInterval.take(),
+            let connectionMetadata = newFlowHandler.getConnectionMetadata(in: &eventContext)?.connectionMetadata
+        {
+            // Whole seconds, as a stream handler sets it. The setter acquires the event context itself,
+            // so it runs once the context is released.
+            self.callouts.add(
+                .setKeepalive(connectionMetadata, seconds: UInt16(clamping: keepAliveInterval.components.seconds)),
+                in: &eventContext
+            )
+        }
+
         // Generate additional CIDs for the peer after handshake completes.
         if self.channelView != nil {
             // The datagram flow was attached in `start`. Tell the channel the peer's advertised size.

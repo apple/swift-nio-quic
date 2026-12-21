@@ -297,6 +297,7 @@ private func setUpClientConnectionMultiplexer(
                 clientConfiguration.initialMaxStreamDataBidiLocal = initialMaxStreamDataBidi
                 clientConfiguration.initialMaxStreamDataBidiRemote = initialMaxStreamDataBidi
                 clientConfiguration.initialMaxStreamsBidi = initialMaxStreamsBidi
+                clientConfiguration.keepAliveInterval = clientKeepAliveTime
                 clientConfiguration.keyLogPath = "/tmp/quic-integration-tests-keylogs"
                 let (quicHandler, connectionMultiplexer) = try QUICHandler.makeHandlerAndConnectionMultiplexer(
                     channel: channel,

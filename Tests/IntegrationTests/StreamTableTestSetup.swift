@@ -120,6 +120,8 @@ func withConsumerPair<
     initialMaxStreamsBidi: Int = 8,
     initialMaxStreamsUni: Int = 8,
     drivers: DriverPairing = .default,
+    configureClient: @escaping @Sendable (inout QUICConfiguration) -> Void = { _ in },
+    configureServer: @escaping @Sendable (inout QUICConfiguration) -> Void = { _ in },
     client: Client,
     server: Server,
     onServerConnection: @escaping @Sendable (_ connection: QUICStreamConnection<Server>) -> Void = { _ in },
@@ -132,6 +134,8 @@ func withConsumerPair<
         initialMaxStreamsBidi: initialMaxStreamsBidi,
         initialMaxStreamsUni: initialMaxStreamsUni,
         drivers: drivers,
+        configureClient: configureClient,
+        configureServer: configureServer,
         makeClientConsumer: { _ in client },
         makeServerConsumer: { connection in
             onServerConnection(connection)
@@ -157,6 +161,8 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
     initialMaxStreamsBidi: Int = 8,
     initialMaxStreamsUni: Int = 8,
     drivers: DriverPairing = .default,
+    configureClient: @escaping @Sendable (inout QUICConfiguration) -> Void = { _ in },
+    configureServer: @escaping @Sendable (inout QUICConfiguration) -> Void = { _ in },
     makeClientConsumer: @escaping @Sendable (_ connection: QUICStreamConnection<Client>) -> Client,
     makeServerConsumer: @escaping @Sendable (_ connection: QUICStreamConnection<Server>) -> Server
 ) async throws -> ConsumerPair<Client, Server> {
@@ -175,6 +181,7 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
         configuration.maxIdleTimeout = maxIdleTimeout
         configuration.initialMaxStreamsBidi = initialMaxStreamsBidi
         configuration.initialMaxStreamsUni = initialMaxStreamsUni
+        configureServer(&configuration)
         return configuration
     }()
 
@@ -186,6 +193,7 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
         configuration.maxIdleTimeout = maxIdleTimeout
         configuration.initialMaxStreamsBidi = initialMaxStreamsBidi
         configuration.initialMaxStreamsUni = initialMaxStreamsUni
+        configureClient(&configuration)
         return configuration
     }()
 
