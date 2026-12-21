@@ -119,6 +119,7 @@ func withConsumerPair<
     maxIdleTimeout: Duration = .seconds(30),
     initialMaxStreamsBidi: Int = 8,
     initialMaxStreamsUni: Int = 8,
+    drivers: DriverPairing = .default,
     client: Client,
     server: Server,
     onServerConnection: @escaping @Sendable (_ connection: QUICStreamConnection<Server>) -> Void = { _ in },
@@ -130,6 +131,7 @@ func withConsumerPair<
         maxIdleTimeout: maxIdleTimeout,
         initialMaxStreamsBidi: initialMaxStreamsBidi,
         initialMaxStreamsUni: initialMaxStreamsUni,
+        drivers: drivers,
         makeClientConsumer: { _ in client },
         makeServerConsumer: { connection in
             onServerConnection(connection)
@@ -154,6 +156,7 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
     maxIdleTimeout: Duration = .seconds(30),
     initialMaxStreamsBidi: Int = 8,
     initialMaxStreamsUni: Int = 8,
+    drivers: DriverPairing = .default,
     makeClientConsumer: @escaping @Sendable (_ connection: QUICStreamConnection<Client>) -> Client,
     makeServerConsumer: @escaping @Sendable (_ connection: QUICStreamConnection<Server>) -> Server
 ) async throws -> ConsumerPair<Client, Server> {
@@ -186,6 +189,8 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
         return configuration
     }()
 
+    // The drivers of the server's connections, in the order they were made.
+    let serverDrivers = NIOLockedValueBox<[QUICConnectionDriver?]>([])
     let serverChannel = try await DatagramBootstrap(group: eventLoopGroup)
         .channelOption(ChannelOptions.maxMessagesPerRead, value: 32)
         .bind(host: host, port: 0)
@@ -196,8 +201,13 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
                 asyncVerifier: nil,
                 authenticator: nil,
                 logger: Logger(label: "Server"),
-                makeConsumer: makeServerConsumer
+                makeConsumer: { connection in
+                    let driver = (connection.channel as? QUICConnectionChannel<Server>)?._forTesting_driver
+                    serverDrivers.withLockedValue { $0.append(driver) }
+                    return makeServerConsumer(connection)
+                }
             )
+            handler.connectionDriver = drivers.server
             try channel.pipeline.syncOperations.addHandler(handler)
             return channel
         }
@@ -220,6 +230,7 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
                     logger: Logger(label: "Client"),
                     makeConsumer: makeClientConsumer
                 )
+                handler.connectionDriver = drivers.client
                 try channel.pipeline.syncOperations.addHandler(handler)
                 return channel
             }
@@ -238,6 +249,12 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
                 throw error
             }
             .get()
+
+        // Each side runs on the driver the test asked for; a connection that fell back to another
+        // driver would test the wrong thing.
+        #expect((clientConnection.channel as? QUICConnectionChannel<Client>)?._forTesting_driver == drivers.client)
+        let madeServerDrivers = serverDrivers.withLockedValue { $0 }
+        #expect(!madeServerDrivers.isEmpty && madeServerDrivers.allSatisfy { $0 == drivers.server })
 
         return ConsumerPair(
             clientConnection: clientConnection,

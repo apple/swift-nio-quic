@@ -123,6 +123,9 @@ public final class QUICHandler<Consumer: QUICStreamConsumer & ~Copyable> {
     private var authenticator: Authenticator?
     /// Makes a consumer for a given connection, `nil` if stream channels are used.
     private let makeConsumer: ((QUICStreamConnection<Consumer>) -> Consumer)?
+    /// The implementation that drives the connections this handler creates. Set it before the first
+    /// connection is created.
+    var connectionDriver: QUICConnectionDriver = .default
 
     private func nextConnectionHandle() -> ConnectionHandle {
         let handle = self.connectionHandle
@@ -245,19 +248,23 @@ public final class QUICHandler<Consumer: QUICStreamConsumer & ~Copyable> {
                 logger[metadataKey: LoggingKeys.addressRemote] = "\(remoteAddress)"
                 return logger
             }()
-            // The context is set when the channel becomes active so force unwrapping is okay here
-            let quicConnection = try SwiftNetworkQUICConnection<Consumer>.client(
-                configuration: self.quicConfiguration,
-                sourceConnectionID: sourceConnectionID,
-                statelessResetTokenGenerator: self.statelessResetTokenGenerator,
-                serverName: serverName,
-                asyncVerifier: asyncVerifierRunner?.asyncVerifier,
-                localAddress: localAddress,
-                remoteAddress: remoteAddress,
-                eventLoop: self.context!.eventLoop,
-                logger: connectionLogger,
-                usesStreamTable: self.makeConsumer != nil
-            )
+            let quicConnection: SwiftNetworkQUICConnection<Consumer>
+            switch self.connectionDriver {
+            case .swiftNetwork:
+                // The context is set when the channel becomes active so force unwrapping is okay here
+                quicConnection = try SwiftNetworkQUICConnection<Consumer>.client(
+                    configuration: self.quicConfiguration,
+                    sourceConnectionID: sourceConnectionID,
+                    statelessResetTokenGenerator: self.statelessResetTokenGenerator,
+                    serverName: serverName,
+                    asyncVerifier: asyncVerifierRunner?.asyncVerifier,
+                    localAddress: localAddress,
+                    remoteAddress: remoteAddress,
+                    eventLoop: self.context!.eventLoop,
+                    logger: connectionLogger,
+                    usesStreamTable: self.makeConsumer != nil
+                )
+            }
 
             let handle = self.nextConnectionHandle()
             let channel = self.makeQUICConnectionChannel(
@@ -1041,18 +1048,21 @@ extension QUICHandler: ChannelInboundHandler where Consumer: ~Copyable {
         )
         let quicConnection: SwiftNetworkQUICConnection<Consumer>
         do {
-            // The context is set when the channel becomes active so force unwrapping is okay here
-            quicConnection = try SwiftNetworkQUICConnection<Consumer>.server(
-                configuration: configuration,
-                sourceConnectionID: newSourceConnectionID,
-                statelessResetTokenGenerator: self.statelessResetTokenGenerator,
-                authenticator: self.authenticator,
-                localAddress: localAddress,
-                remoteAddress: addressedEnvelope.remoteAddress,
-                logger: connectionLogger,
-                eventLoop: self.context!.eventLoop,
-                usesStreamTable: self.makeConsumer != nil
-            )
+            switch self.connectionDriver {
+            case .swiftNetwork:
+                // The context is set when the channel becomes active so force unwrapping is okay here
+                quicConnection = try SwiftNetworkQUICConnection<Consumer>.server(
+                    configuration: configuration,
+                    sourceConnectionID: newSourceConnectionID,
+                    statelessResetTokenGenerator: self.statelessResetTokenGenerator,
+                    authenticator: self.authenticator,
+                    localAddress: localAddress,
+                    remoteAddress: addressedEnvelope.remoteAddress,
+                    logger: connectionLogger,
+                    eventLoop: self.context!.eventLoop,
+                    usesStreamTable: self.makeConsumer != nil
+                )
+            }
         } catch {
             // Admission already counted this connection, but its release callbacks are only
             // registered once it exists. Give the slots back here.
