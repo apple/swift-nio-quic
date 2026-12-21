@@ -65,6 +65,19 @@ final class QUICConnectionChannel<Consumer: QUICStreamConsumer & ~Copyable>: @un
     /// The underlying SwiftNetwork-backed QUIC connection.
     private let _connection: Connection
 
+    #if DEBUG
+    /// The implementation that drives the connection, or `nil` for a test connection. Safe from any
+    /// thread: `_connection` never changes.
+    var _forTesting_driver: QUICConnectionDriver? {
+        switch self._connection {
+        case .live:
+            return .swiftNetwork
+        case .test:
+            return nil
+        }
+    }
+    #endif
+
     /// A registrar for connection IDs.
     private let _registrar: ConnectionIDRegistrar
 
