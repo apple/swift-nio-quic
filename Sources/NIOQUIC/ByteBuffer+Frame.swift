@@ -12,11 +12,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-@_spi(CustomByteBufferAllocator) public import NIOCore
-@_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetwork
+import NIOCore
+@_spi(ProtocolProvider) import SwiftNetwork
 
 extension NIOCore.ByteBuffer {
-    @inlinable
     internal mutating func withUnsafeMutableReadableBytesWithStorageManagement2<T>(
         _ body: (UnsafeMutableRawBufferPointer, AnyObject) throws -> T
     ) rethrows -> T {
