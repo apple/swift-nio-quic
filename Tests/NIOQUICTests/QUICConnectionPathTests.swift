@@ -23,14 +23,6 @@ import Testing
 
 @testable import NIOQUIC
 
-#if canImport(Glibc)
-import Glibc
-#elseif canImport(Android)
-import Android
-#elseif canImport(Musl)
-import Musl
-#endif
-
 struct QUICConnectionPathTests {
     /// Runs `body` with a new path.
     ///

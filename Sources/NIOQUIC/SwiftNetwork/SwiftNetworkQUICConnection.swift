@@ -430,10 +430,13 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
         self.multipathLinkage = multipathLinkage
         self.swiftNetworkParameters = swiftNetworkParameters
 
-        // SwiftNIO fails writes with a segment size on platforms where it doesn't support GSO.
-        let supportsGSO = System.supportsUDPSegmentationOffload
-        self.framePool = FramePool.makePool(forGSO: supportsGSO)
-        self.pathMaxSegments = supportsGSO ? 64 : 1
+        #if os(Linux) || os(Android)
+        self.framePool = FramePool.makePool(forGSO: true)
+        self.pathMaxSegments = 64
+        #else
+        self.framePool = FramePool.makePool(forGSO: false)
+        self.pathMaxSegments = 1
+        #endif
         self.pathBufferPoolCapacity = 8
 
         self.connectionQLogID = ConnectionConstants.nextClientConnectionQLogID()
