@@ -17,7 +17,7 @@ import NIOCore
 import Synchronization
 import XCTest
 
-extension XCTestCase {
+enum TestResources {
     static let goodTestCertificatePath: String = Bundle.module.url(forResource: "testcert", withExtension: "pem")!.path
 
     static let goodTestCertificateKeyPath: String = Bundle.module.url(forResource: "testkey", withExtension: "pem")!
@@ -28,6 +28,13 @@ extension XCTestCase {
 
     static let testPublicKeyPath: String = Bundle.module.url(forResource: "publicKey", withExtension: "der")!
         .path
+}
+
+extension XCTestCase {
+    static let goodTestCertificatePath: String = TestResources.goodTestCertificatePath
+    static let goodTestCertificateKeyPath: String = TestResources.goodTestCertificateKeyPath
+    static let testPrivateKeyPath: String = TestResources.testPrivateKeyPath
+    static let testPublicKeyPath: String = TestResources.testPublicKeyPath
 }
 
 @available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *)
