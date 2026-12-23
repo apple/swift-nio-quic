@@ -21,43 +21,217 @@ import NIOEmbedded
 import NIOPosix
 import NIOQUICHelpers
 import Synchronization
-import XCTest
+import Testing
 
 @testable import NIOQUIC
 
-@available(anyAppleOS 27, *)
-final class IntegrationTests: XCTestCase {
-    func testHTTP09Requests() async throws {
+@Suite(.timeLimit(.minutes(1)))
+struct IntegrationTests {
+    @available(anyAppleOS 27, *)
+    private func withIsolatedPair(
+        maxIdleTimeout: Duration = .milliseconds(5000),
+        clientKeepAliveTime: Duration? = nil,
+        extraClientALPNs: [String] = [],
+        clientDebugChannelInitializer: (@Sendable (any Channel) throws -> Void)? = nil,
+        clientConnectionIDGenerator: any QUICConnectionID.Generator = QUICConnectionID.RandomGenerator(),
+        serverConnectionIDGenerator: any QUICConnectionID.Generator = QUICConnectionID.RandomGenerator(),
+        serverMaxGracefulShutdownDuration: Duration? = .seconds(60),
+        _ body: (
+            _ clientChannel: any Channel,
+            _ serverChannel: any Channel,
+            _ serverMultiplexer: QUICHandler<QUICStreamChannels>.ConnectionMultiplexer<
+                NIOAsyncChannel<ByteBuffer, ByteBuffer>
+            >,
+            _ clientMultiplexer: QUICHandler<QUICStreamChannels>.ConnectionMultiplexer<Never>
+        ) async throws -> Void
+    ) async throws {
+        let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        do {
+            let (clientChannel, serverChannel, serverMultiplexer, clientMultiplexer) =
+                try await makeClientAndServerPair(
+                    testMode: .network(eventLoopGroup: eventLoopGroup, host: "127.0.0.1"),
+                    maxIdleTimeout: maxIdleTimeout,
+                    clientKeepAliveTime: clientKeepAliveTime,
+                    extraClientALPNs: extraClientALPNs,
+                    clientDebugChannelInitializer: clientDebugChannelInitializer,
+                    clientConnectionIDGenerator: clientConnectionIDGenerator,
+                    serverConnectionIDGenerator: serverConnectionIDGenerator,
+                    serverMaxGracefulShutdownDuration: serverMaxGracefulShutdownDuration
+                )
+            try await body(clientChannel, serverChannel, serverMultiplexer, clientMultiplexer)
+            try? await clientChannel.close()
+            try? await serverChannel.close()
+            try await eventLoopGroup.shutdownGracefully()
+        } catch {
+            try? await eventLoopGroup.shutdownGracefully()
+            throw error
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func testHTTP09Requests() async throws {
         // To open more streams you will need to plumb this through on the QUIC stream options. Max is 8.
         let requestCount = 6
 
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
+        try await self.withIsolatedPair { _, serverChannel, serverMultiplexer, clientMultiplexer in
+            let connection = try await clientMultiplexer.createNewConnection(
+                serverName: serverChannel.localAddress!.ipAddress!,
+                remoteAddress: serverChannel.localAddress!,
+                inboundStreamInitializer: { channel in
+                    channel.eventLoop.makeCompletedFuture { fatalError() }
+                }
+            )
 
-        let connection = try await clientMultiplexer.createNewConnection(
-            serverName: serverChannel.localAddress!.ipAddress!,
-            remoteAddress: serverChannel.localAddress!,
-            inboundStreamInitializer: { channel in
-                channel.eventLoop.makeCompletedFuture { fatalError() }
-            }
-        )
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                for await connection in serverMultiplexer.inboundConnections {
-                    for await stream in connection.inboundStreams {
-                        try await stream.executeThenClose { inbound, outbound in
-                            for try await buffer in inbound {
-                                XCTAssertEqual(buffer, .init(string: "GET /foo"))
-                                try await outbound.write(.init(string: "<b>Success</b>"))
-                                outbound.finish()
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await connection in serverMultiplexer.inboundConnections {
+                        for await stream in connection.inboundStreams {
+                            try await stream.executeThenClose { inbound, outbound in
+                                for try await buffer in inbound {
+                                    #expect(buffer == .init(string: "GET /foo"))
+                                    try await outbound.write(.init(string: "<b>Success</b>"))
+                                    outbound.finish()
+                                }
                             }
                         }
                     }
                 }
+
+                let responses = Atomic(0)
+                for _ in 0..<requestCount {
+                    let stream = try await connection.createBidirectionalStream { streamInitializer in
+                        streamInitializer.channel.eventLoop.makeCompletedFuture {
+                            try NIOAsyncChannel(
+                                wrappingChannelSynchronously: streamInitializer.channel,
+                                configuration: .init(
+                                    isOutboundHalfClosureEnabled: true,
+                                    inboundType: ByteBuffer.self,
+                                    outboundType: ByteBuffer.self
+                                )
+                            )
+                        }
+                    }
+                    try await stream.executeThenClose { inbound, outbound in
+                        try await outbound.write(.init(string: "GET /foo"))
+                        outbound.finish()
+
+                        for try await buffer in inbound {
+                            #expect(buffer == .init(string: "<b>Success</b>"))
+                            responses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+                        }
+                    }
+                }
+
+                #expect(responses.load(ordering: .sequentiallyConsistent) == requestCount)
+
+                group.cancelAll()
+            }
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func testNewStreamAfterStreamIteratorCancelled() async throws {
+        /// The server received an inbound stream on a connection after the task consuming inbound streams has been cancelled.
+        /// This means the asyncchannel is dropped.
+        /// This tests that the quic connection retains ownership and takes care of shutting down the asyncchannel
+        /// If it did not, the asycnchannel would fatalError in its deinit
+        try await self.withIsolatedPair { _, serverChannel, serverMultiplexer, clientMultiplexer in
+            let connection = try await clientMultiplexer.createNewConnection(
+                serverName: serverChannel.localAddress!.ipAddress!,
+                remoteAddress: serverChannel.localAddress!,
+                inboundStreamInitializer: { channel in
+                    channel.eventLoop.makeCompletedFuture { fatalError() }
+                }
+            )
+
+            enum Event {
+                case cancelServer
+                case makeRequest
             }
 
-            let responses = Atomic(0)
-            for _ in 0..<requestCount {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                let (eventStream, eventContinutation) = AsyncStream.makeStream(of: Event.self)
+                group.addTask {
+                    // Server waiting for incoming connection and expect one request on it
+                    var connectionIterator = serverMultiplexer.inboundConnections.makeAsyncIterator()
+                    let firstConnection = await connectionIterator.next()!
+
+                    var streamIterator = firstConnection.inboundStreams.makeAsyncIterator()
+
+                    eventContinutation.yield(.cancelServer)
+
+                    // stream iterator should now be cancelled. Now we send in a request
+                    eventContinutation.yield(.makeRequest)
+
+                    // Stream doesn't come because we're cancelled
+                    let firstStream = await streamIterator.next()
+                    #expect(firstStream == nil)
+
+                    // No more connections
+                    let nextConnection = await connectionIterator.next()
+                    #expect(nextConnection == nil)
+
+                    // test is finished
+                    eventContinutation.finish()
+                }
+
+                // The server will drive the event stream so we can send it requests when it wants
+                for await event in eventStream {
+                    switch event {
+                    case .cancelServer:
+                        group.cancelAll()
+                    case .makeRequest:
+                        // Make one stream, and write a request on it.
+                        let stream = try await connection.createBidirectionalStream { streamInitializer in
+                            streamInitializer.channel.eventLoop.makeCompletedFuture {
+                                try NIOAsyncChannel(
+                                    wrappingChannelSynchronously: streamInitializer.channel,
+                                    configuration: .init(
+                                        isOutboundHalfClosureEnabled: true,
+                                        inboundType: ByteBuffer.self,
+                                        outboundType: ByteBuffer.self
+                                    )
+                                )
+                            }
+                        }
+                        try await stream.executeThenClose { _, outbound in
+                            try await outbound.write(.init(string: "GET /foo"))
+                            outbound.finish()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func testShutdownForcefully() async throws {
+        try await self.withIsolatedPair(
+            serverMaxGracefulShutdownDuration: .zero
+        ) { _, serverChannel, serverMultiplexer, clientMultiplexer in
+            let connection = try await clientMultiplexer.createNewConnection(
+                serverName: serverChannel.localAddress!.ipAddress!,
+                remoteAddress: serverChannel.localAddress!,
+                inboundStreamInitializer: { channel in
+                    channel.eventLoop.makeCompletedFuture { fatalError() }
+                }
+            )
+
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await connection in serverMultiplexer.inboundConnections {
+                        for await stream in connection.inboundStreams {
+                            try await stream.executeThenClose { inbound, outbound in
+                                for try await buffer in inbound {
+                                    #expect(buffer == .init(string: "GET /foo"))
+                                    try await outbound.write(.init(string: "<b>Success</b>"))
+                                    outbound.finish()
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let stream = try await connection.createBidirectionalStream { streamInitializer in
                     streamInitializer.channel.eventLoop.makeCompletedFuture {
                         try NIOAsyncChannel(
@@ -72,202 +246,74 @@ final class IntegrationTests: XCTestCase {
                 }
                 try await stream.executeThenClose { inbound, outbound in
                     try await outbound.write(.init(string: "GET /foo"))
-                    outbound.finish()
 
                     for try await buffer in inbound {
-                        XCTAssertEqual(buffer, .init(string: "<b>Success</b>"))
-                        responses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+                        #expect(buffer == .init(string: "<b>Success</b>"))
+
+                        serverChannel.pipeline.fireUserInboundEventTriggered(ChannelShouldQuiesceEvent())
+                        try await serverChannel.closeFuture.get()
                     }
                 }
-            }
 
-            XCTAssertEqual(responses.load(ordering: .sequentiallyConsistent), requestCount)
-
-            group.cancelAll()
-        }
-    }
-
-    func testNewStreamAfterStreamIteratorCancelled() async throws {
-        /// The server received an inbound stream on a connection after the task consuming inbound streams has been cancelled.
-        /// This means the asyncchannel is dropped.
-        /// This tests that the quic connection retains ownership and takes care of shutting down the asyncchannel
-        /// If it did not, the asycnchannel would fatalError in its deinit
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
-
-        let connection = try await clientMultiplexer.createNewConnection(
-            serverName: serverChannel.localAddress!.ipAddress!,
-            remoteAddress: serverChannel.localAddress!,
-            inboundStreamInitializer: { channel in
-                channel.eventLoop.makeCompletedFuture { fatalError() }
-            }
-        )
-
-        enum Event {
-            case cancelServer
-            case makeRequest
-        }
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            let (eventStream, eventContinutation) = AsyncStream.makeStream(of: Event.self)
-            group.addTask {
-                // Server waiting for incoming connection and expect one request on it
-                var connectionIterator = serverMultiplexer.inboundConnections.makeAsyncIterator()
-                let firstConnection = await connectionIterator.next()!
-
-                var streamIterator = firstConnection.inboundStreams.makeAsyncIterator()
-
-                eventContinutation.yield(.cancelServer)
-
-                // stream iterator should now be cancelled. Now we send in a request
-                eventContinutation.yield(.makeRequest)
-
-                // Stream doesn't come because we're cancelled
-                let firstStream = await streamIterator.next()
-                XCTAssertNil(firstStream)
-
-                // No more connections
-                let nextConnection = await connectionIterator.next()
-                XCTAssertNil(nextConnection)
-
-                // test is finished
-                eventContinutation.finish()
-            }
-
-            // The server will drive the event stream so we can send it requests when it wants
-            for await event in eventStream {
-                switch event {
-                case .cancelServer:
-                    group.cancelAll()
-                case .makeRequest:
-                    // Make one stream, and write a request on it.
-                    let stream = try await connection.createBidirectionalStream { streamInitializer in
-                        streamInitializer.channel.eventLoop.makeCompletedFuture {
-                            try NIOAsyncChannel(
-                                wrappingChannelSynchronously: streamInitializer.channel,
-                                configuration: .init(
-                                    isOutboundHalfClosureEnabled: true,
-                                    inboundType: ByteBuffer.self,
-                                    outboundType: ByteBuffer.self
-                                )
-                            )
-                        }
-                    }
-                    try await stream.executeThenClose { _, outbound in
-                        try await outbound.write(.init(string: "GET /foo"))
-                        outbound.finish()
-                    }
-                }
+                group.cancelAll()
             }
         }
     }
 
-    func testShutdownForcefully() async throws {
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair(
-            serverMaxGracefulShutdownDuration: .zero
-        )
+    @available(anyAppleOS 27, *)
+    @Test func testCloseInput() async throws {
+        try await self.withIsolatedPair { _, serverChannel, serverMultiplexer, clientMultiplexer in
+            let connection = try await clientMultiplexer.createNewConnection(
+                serverName: serverChannel.localAddress!.ipAddress!,
+                remoteAddress: serverChannel.localAddress!,
+                inboundStreamInitializer: { channel in
+                    channel.eventLoop.makeCompletedFuture { fatalError() }
+                }
+            )
 
-        let connection = try await clientMultiplexer.createNewConnection(
-            serverName: serverChannel.localAddress!.ipAddress!,
-            remoteAddress: serverChannel.localAddress!,
-            inboundStreamInitializer: { channel in
-                channel.eventLoop.makeCompletedFuture { fatalError() }
-            }
-        )
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                for await connection in serverMultiplexer.inboundConnections {
-                    for await stream in connection.inboundStreams {
-                        try await stream.executeThenClose { inbound, outbound in
-                            for try await buffer in inbound {
-                                XCTAssertEqual(buffer, .init(string: "GET /foo"))
-                                try await outbound.write(.init(string: "<b>Success</b>"))
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await connection in serverMultiplexer.inboundConnections {
+                        for await stream in connection.inboundStreams {
+                            try await stream.executeThenClose { inbound, outbound in
+                                for try await buffer in inbound {
+                                    #expect(buffer == .init(string: "GET /foo"))
+                                    try await outbound.write(.init(string: "<b>Success</b>"))
+                                }
                                 outbound.finish()
                             }
                         }
                     }
                 }
-            }
 
-            let stream = try await connection.createBidirectionalStream { streamInitializer in
-                streamInitializer.channel.eventLoop.makeCompletedFuture {
-                    try NIOAsyncChannel(
-                        wrappingChannelSynchronously: streamInitializer.channel,
-                        configuration: .init(
-                            isOutboundHalfClosureEnabled: true,
-                            inboundType: ByteBuffer.self,
-                            outboundType: ByteBuffer.self
+                let stream = try await connection.createBidirectionalStream { streamInitializer in
+                    streamInitializer.channel.eventLoop.makeCompletedFuture {
+                        try NIOAsyncChannel(
+                            wrappingChannelSynchronously: streamInitializer.channel,
+                            configuration: .init(
+                                isOutboundHalfClosureEnabled: true,
+                                inboundType: ByteBuffer.self,
+                                outboundType: ByteBuffer.self
+                            )
                         )
-                    )
-                }
-            }
-            try await stream.executeThenClose { inbound, outbound in
-                try await outbound.write(.init(string: "GET /foo"))
-
-                for try await buffer in inbound {
-                    XCTAssertEqual(buffer, .init(string: "<b>Success</b>"))
-
-                    serverChannel.pipeline.fireUserInboundEventTriggered(ChannelShouldQuiesceEvent())
-                    try await serverChannel.closeFuture.get()
-                }
-            }
-
-            group.cancelAll()
-        }
-    }
-
-    func testCloseInput() async throws {
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
-
-        let connection = try await clientMultiplexer.createNewConnection(
-            serverName: serverChannel.localAddress!.ipAddress!,
-            remoteAddress: serverChannel.localAddress!,
-            inboundStreamInitializer: { channel in
-                channel.eventLoop.makeCompletedFuture { fatalError() }
-            }
-        )
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                for await connection in serverMultiplexer.inboundConnections {
-                    for await stream in connection.inboundStreams {
-                        try await stream.executeThenClose { inbound, outbound in
-                            for try await buffer in inbound {
-                                XCTAssertEqual(buffer, .init(string: "GET /foo"))
-                                try await outbound.write(.init(string: "<b>Success</b>"))
-                            }
-                            outbound.finish()
-                        }
                     }
                 }
-            }
+                try await stream.executeThenClose { inbound, outbound in
+                    try await outbound.write(.init(string: "GET /foo"))
 
-            let stream = try await connection.createBidirectionalStream { streamInitializer in
-                streamInitializer.channel.eventLoop.makeCompletedFuture {
-                    try NIOAsyncChannel(
-                        wrappingChannelSynchronously: streamInitializer.channel,
-                        configuration: .init(
-                            isOutboundHalfClosureEnabled: true,
-                            inboundType: ByteBuffer.self,
-                            outboundType: ByteBuffer.self
-                        )
-                    )
+                    for try await buffer in inbound {
+                        #expect(buffer == .init(string: "<b>Success</b>"))
+                        outbound.finish()
+                    }
                 }
-            }
-            try await stream.executeThenClose { inbound, outbound in
-                try await outbound.write(.init(string: "GET /foo"))
 
-                for try await buffer in inbound {
-                    XCTAssertEqual(buffer, .init(string: "<b>Success</b>"))
-                    outbound.finish()
-                }
+                group.cancelAll()
             }
-
-            group.cancelAll()
         }
     }
 
-    func testPing() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testPing() async throws {
         let testingEventLoop = NIOAsyncTestingEventLoop()
 
         let (clientChannel, serverChannel, serverMultiplexer, clientMultiplexer) =
@@ -280,11 +326,11 @@ final class IntegrationTests: XCTestCase {
         let connection = try await withThrowingTaskGroup { group in
             group.addTask {
                 while !Task.isCancelled {
-                    try await Self.deliverAllBytes(
+                    try await deliverAllBytes(
                         from: clientChannel as! NIOAsyncTestingChannel,
                         to: serverChannel as! NIOAsyncTestingChannel
                     )
-                    try await Self.deliverAllBytes(
+                    try await deliverAllBytes(
                         from: serverChannel as! NIOAsyncTestingChannel,
                         to: clientChannel as! NIOAsyncTestingChannel
                     )
@@ -306,11 +352,11 @@ final class IntegrationTests: XCTestCase {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 while !Task.isCancelled {
-                    try await Self.deliverAllBytes(
+                    try await deliverAllBytes(
                         from: clientChannel as! NIOAsyncTestingChannel,
                         to: serverChannel as! NIOAsyncTestingChannel
                     )
-                    try await Self.deliverAllBytes(
+                    try await deliverAllBytes(
                         from: serverChannel as! NIOAsyncTestingChannel,
                         to: clientChannel as! NIOAsyncTestingChannel
                     )
@@ -322,7 +368,7 @@ final class IntegrationTests: XCTestCase {
                     for await stream in connection.inboundStreams {
                         try await stream.executeThenClose { inbound, outbound in
                             for try await buffer in inbound {
-                                XCTAssertEqual(buffer, .init(string: "GET /foo"))
+                                #expect(buffer == .init(string: "GET /foo"))
                                 // Respond after 3 seconds without blocking the server thread
                                 await testingEventLoop.advanceTime(by: .seconds(3))
                                 try await outbound.write(.init(string: "<b>Success</b>"))
@@ -351,7 +397,7 @@ final class IntegrationTests: XCTestCase {
                 outbound.finish()
 
                 for try await buffer in inbound {
-                    XCTAssertEqual(buffer, .init(string: "<b>Success</b>"))
+                    #expect(buffer == .init(string: "<b>Success</b>"))
                     _ = clientGotResponse.exchange(true, ordering: .sequentiallyConsistent)
                 }
             }
@@ -361,7 +407,8 @@ final class IntegrationTests: XCTestCase {
         }
     }
 
-    func testChannelShouldQuiesce_forceClosesConnectionsAfterMaximumGracefulShutdownDuration() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testChannelShouldQuiesce_forceClosesConnectionsAfterMaximumGracefulShutdownDuration() async throws {
         let testingEventLoop = NIOAsyncTestingEventLoop()
         let (clientChannel, serverChannel, streamInitializerCompletion) =
             try await Self.makeClientAndServerWithPendingStream(
@@ -376,18 +423,19 @@ final class IntegrationTests: XCTestCase {
         await testingEventLoop.advanceTime(by: .milliseconds(999))
 
         // The pending stream initializer stops the connection from closing gracefully.
-        XCTAssertFalse(serverClosed.withLockedValue { $0 })
+        #expect(!serverClosed.withLockedValue { $0 })
 
         // Reaching the deadline forcefully closes the connection. This should let the server channel close.
         await testingEventLoop.advanceTime(by: .milliseconds(1))
-        XCTAssertTrue(serverClosed.withLockedValue { $0 })
+        #expect(serverClosed.withLockedValue { $0 })
 
         // Now complete the stream initializer promise.
         streamInitializerCompletion.succeed()
         try await clientChannel.close()
     }
 
-    func testChannelShouldQuiesce_whenAlreadyShuttingDown_isIgnored() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testChannelShouldQuiesce_whenAlreadyShuttingDown_isIgnored() async throws {
         let testingEventLoop = NIOAsyncTestingEventLoop()
         let (clientChannel, serverChannel, streamInitializerCompletion) =
             try await Self.makeClientAndServerWithPendingStream(
@@ -405,14 +453,14 @@ final class IntegrationTests: XCTestCase {
         // restart the shutdown with a new deadline.
         serverChannel.pipeline.fireUserInboundEventTriggered(ChannelShouldQuiesceEvent())
         await testingEventLoop.run()
-        XCTAssertFalse(serverClosed.withLockedValue { $0 })
+        #expect(!serverClosed.withLockedValue { $0 })
 
         await testingEventLoop.advanceTime(by: .milliseconds(499))
-        XCTAssertFalse(serverClosed.withLockedValue { $0 })
+        #expect(!serverClosed.withLockedValue { $0 })
 
         // The deadline set by the first event still applies.
         await testingEventLoop.advanceTime(by: .milliseconds(1))
-        XCTAssertTrue(serverClosed.withLockedValue { $0 })
+        #expect(serverClosed.withLockedValue { $0 })
 
         streamInitializerCompletion.succeed()
         try await clientChannel.close()
@@ -421,6 +469,7 @@ final class IntegrationTests: XCTestCase {
     /// Creates a client and server on `testingEventLoop` where the server has one connection which can't close
     /// gracefully, because the initializer of its only stream doesn't complete until `streamInitializerCompletion`
     /// succeeds.
+    @available(anyAppleOS 27, *)
     private static func makeClientAndServerWithPendingStream(
         testingEventLoop: NIOAsyncTestingEventLoop,
         serverMaxGracefulShutdownDuration: Duration?
@@ -448,8 +497,8 @@ final class IntegrationTests: XCTestCase {
         try await withThrowingTaskGroup { group in
             group.addTask {
                 while !Task.isCancelled {
-                    try await Self.deliverAllBytes(from: testingClientChannel, to: testingServerChannel)
-                    try await Self.deliverAllBytes(from: testingServerChannel, to: testingClientChannel)
+                    try await deliverAllBytes(from: testingClientChannel, to: testingServerChannel)
+                    try await deliverAllBytes(from: testingServerChannel, to: testingClientChannel)
                 }
             }
 
@@ -483,50 +532,128 @@ final class IntegrationTests: XCTestCase {
         return closed
     }
 
-    func testHandleVeryLargeInitialPackets() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testHandleVeryLargeInitialPackets() async throws {
         // This is like the HTTP/0.9 test, but we send a massive ALPN payload. This is done
         // to cause the initial packet to be spread across multiple datagrams.
         let requestCount = 10
 
         let recorder = PacketHeaderRecorderHandler()
+        let addRecorder: @Sendable (any Channel) throws -> Void = { channel in
+            try channel.pipeline.syncOperations.addHandler(recorder, position: .first)
+        }
 
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair(
+        try await self.withIsolatedPair(
             extraClientALPNs: Array(repeating: "ignored", count: 1000),
-            clientDebugChannelInitializer: { channel in
-                try channel.pipeline.syncOperations.addHandler(recorder, position: .first)
-            }
-        )
+            clientDebugChannelInitializer: addRecorder
+        ) { _, serverChannel, serverMultiplexer, clientMultiplexer in
+            let connection = try await clientMultiplexer.createNewConnection(
+                serverName: serverChannel.localAddress!.ipAddress!,
+                remoteAddress: serverChannel.localAddress!,
+                inboundStreamInitializer: { channel in
+                    channel.eventLoop.makeCompletedFuture { fatalError() }
+                }
+            )
 
-        let connection = try await clientMultiplexer.createNewConnection(
-            serverName: serverChannel.localAddress!.ipAddress!,
-            remoteAddress: serverChannel.localAddress!,
-            inboundStreamInitializer: { channel in
-                channel.eventLoop.makeCompletedFuture { fatalError() }
-            }
-        )
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                for await connection in serverMultiplexer.inboundConnections {
-                    for await stream in connection.inboundStreams {
-                        try await stream.executeThenClose { inbound, outbound in
-                            for try await buffer in inbound {
-                                XCTAssertEqual(buffer, .init(string: "GET /foo"))
-                                try await outbound.write(.init(string: "<b>Success</b>"))
-                                outbound.finish()
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await connection in serverMultiplexer.inboundConnections {
+                        for await stream in connection.inboundStreams {
+                            try await stream.executeThenClose { inbound, outbound in
+                                for try await buffer in inbound {
+                                    #expect(buffer == .init(string: "GET /foo"))
+                                    try await outbound.write(.init(string: "<b>Success</b>"))
+                                    outbound.finish()
+                                }
                             }
                         }
                     }
                 }
+
+                let responses = Atomic(0)
+                for _ in 0..<requestCount {
+                    let stream = try await connection.createBidirectionalStream {
+                        let channel = $0.channel
+                        return channel.eventLoop.makeCompletedFuture {
+                            try NIOAsyncChannel(
+                                wrappingChannelSynchronously: channel,
+                                configuration: .init(
+                                    isOutboundHalfClosureEnabled: true,
+                                    inboundType: ByteBuffer.self,
+                                    outboundType: ByteBuffer.self
+                                )
+                            )
+                        }
+                    }
+                    try await stream.executeThenClose { inbound, outbound in
+                        try await outbound.write(.init(string: "GET /foo"))
+                        outbound.finish()
+
+                        for try await buffer in inbound {
+                            #expect(buffer == .init(string: "<b>Success</b>"))
+                            responses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+                        }
+                    }
+                }
+
+                #expect(responses.load(ordering: .sequentiallyConsistent) == 10)
+
+                group.cancelAll()
             }
 
-            let responses = Atomic(0)
-            for _ in 0..<requestCount {
-                let stream = try await connection.createBidirectionalStream {
-                    let channel = $0.channel
-                    return channel.eventLoop.makeCompletedFuture {
-                        try NIOAsyncChannel(
-                            wrappingChannelSynchronously: channel,
+            let headers = recorder.headers.withLockedValue { $0 }
+
+            // We expect to see all the initial headers (there may be more than one!) using the same SCID.
+
+            let initialHeaders = headers.prefix(while: { $0.type == .initial })
+            let initialSCIDs = Set(initialHeaders.map { $0.sourceConnectionID })
+            #expect(initialSCIDs.count == 1)
+        }
+    }
+
+    // This test verifies that when we send an application close error, we don't
+    // mistakenly treat our own sent error as a peer error.
+    @available(anyAppleOS 27, *)
+    @Test func testApplicationCloseErrorDirection() async throws {
+        try await self.withIsolatedPair { _, serverChannel, serverMultiplexer, clientMultiplexer in
+            let serverReceivedStreamPromise = serverChannel.eventLoop.makePromise(of: Void.self)
+            defer { serverReceivedStreamPromise.fail(ChannelError.alreadyClosed) }
+            let clientErrorHandler = ClientApplicationCloseHandler()
+            let connectionChannelBox: NIOLockedValueBox<(any Channel)?> = NIOLockedValueBox(nil)
+
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await connection in serverMultiplexer.inboundConnections {
+                        for await stream in connection.inboundStreams {
+                            try await stream.executeThenClose { inbound, outbound in
+                                for try await buffer in inbound {
+                                    #expect(buffer == .init(string: "GET /foo"))
+                                    serverReceivedStreamPromise.succeed()
+                                    // Don't respond - client will close the connection
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let connection = try await clientMultiplexer.createNewConnection(
+                    serverName: serverChannel.localAddress!.ipAddress!,
+                    remoteAddress: serverChannel.localAddress!,
+                    inboundStreamInitializer: { channel in
+                        channel.eventLoop.makeCompletedFuture { fatalError() }
+                    }
+                )
+
+                // Create a stream and send a request
+                let stream = try await connection.createBidirectionalStream { streamInitializer in
+                    streamInitializer.channel.eventLoop.makeCompletedFuture {
+                        // Capture the connection channel (parent of stream channel) and install error handler
+                        let connectionChannel = streamInitializer.channel.parent!
+                        connectionChannelBox.withLockedValue { $0 = connectionChannel }
+                        try connectionChannel.pipeline.syncOperations.addHandler(clientErrorHandler)
+
+                        return try NIOAsyncChannel(
+                            wrappingChannelSynchronously: streamInitializer.channel,
                             configuration: .init(
                                 isOutboundHalfClosureEnabled: true,
                                 inboundType: ByteBuffer.self,
@@ -535,210 +662,140 @@ final class IntegrationTests: XCTestCase {
                         )
                     }
                 }
+
                 try await stream.executeThenClose { inbound, outbound in
                     try await outbound.write(.init(string: "GET /foo"))
                     outbound.finish()
 
-                    for try await buffer in inbound {
-                        XCTAssertEqual(buffer, .init(string: "<b>Success</b>"))
-                        responses.wrappingAdd(1, ordering: .sequentiallyConsistent)
-                    }
-                }
-            }
+                    // Wait for server to receive the stream
+                    try await serverReceivedStreamPromise.futureResult.get()
 
-            XCTAssertEqual(responses.load(ordering: .sequentiallyConsistent), 10)
-
-            group.cancelAll()
-        }
-
-        let headers = recorder.headers.withLockedValue { $0 }
-
-        // We expect to see all the initial headers (there may be more than one!) using the same SCID.
-
-        let initialHeaders = headers.prefix(while: { $0.type == .initial })
-        let initialSCIDs = Set(initialHeaders.map { $0.sourceConnectionID })
-        XCTAssertEqual(initialSCIDs.count, 1)
-    }
-
-    // This test verifies that when we send an application close error, we don't
-    // mistakenly treat our own sent error as a peer error.
-    func testApplicationCloseErrorDirection() async throws {
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
-
-        let serverReceivedStreamPromise = serverChannel.eventLoop.makePromise(of: Void.self)
-        let clientErrorHandler = ClientApplicationCloseHandler()
-        let connectionChannelBox: NIOLockedValueBox<(any Channel)?> = NIOLockedValueBox(nil)
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                for await connection in serverMultiplexer.inboundConnections {
-                    for await stream in connection.inboundStreams {
-                        try await stream.executeThenClose { inbound, outbound in
-                            for try await buffer in inbound {
-                                XCTAssertEqual(buffer, .init(string: "GET /foo"))
-                                serverReceivedStreamPromise.succeed()
-                                // Don't respond - client will close the connection
-                            }
-                        }
-                    }
-                }
-            }
-
-            let connection = try await clientMultiplexer.createNewConnection(
-                serverName: serverChannel.localAddress!.ipAddress!,
-                remoteAddress: serverChannel.localAddress!,
-                inboundStreamInitializer: { channel in
-                    channel.eventLoop.makeCompletedFuture { fatalError() }
-                }
-            )
-
-            // Create a stream and send a request
-            let stream = try await connection.createBidirectionalStream { streamInitializer in
-                streamInitializer.channel.eventLoop.makeCompletedFuture {
-                    // Capture the connection channel (parent of stream channel) and install error handler
-                    let connectionChannel = streamInitializer.channel.parent!
-                    connectionChannelBox.withLockedValue { $0 = connectionChannel }
-                    try connectionChannel.pipeline.syncOperations.addHandler(clientErrorHandler)
-
-                    return try NIOAsyncChannel(
-                        wrappingChannelSynchronously: streamInitializer.channel,
-                        configuration: .init(
-                            isOutboundHalfClosureEnabled: true,
-                            inboundType: ByteBuffer.self,
-                            outboundType: ByteBuffer.self
+                    // Get the connection channel and trigger an application close FROM the client
+                    connectionChannelBox.withLockedValue { connectionChannel in
+                        connectionChannel?.triggerUserOutboundEvent(
+                            NIOQUICHelpers.QUICCloseConnectionEvent(
+                                code: NIOQUICHelpers.QUICApplicationErrorCode(42)!,
+                                reasonPhrase: "client initiated close"
+                            ),
+                            promise: nil
                         )
-                    )
+                    }
                 }
+
+                group.cancelAll()
             }
 
-            try await stream.executeThenClose { inbound, outbound in
-                try await outbound.write(.init(string: "GET /foo"))
-                outbound.finish()
+            // Get the errors caught by the client
+            let thrownErrors = await clientErrorHandler.getErrors()
 
-                // Wait for server to receive the stream
-                try await serverReceivedStreamPromise.futureResult.get()
-
-                // Get the connection channel and trigger an application close FROM the client
-                connectionChannelBox.withLockedValue { connectionChannel in
-                    connectionChannel?.triggerUserOutboundEvent(
-                        NIOQUICHelpers.QUICCloseConnectionEvent(
-                            code: NIOQUICHelpers.QUICApplicationErrorCode(42)!,
-                            reasonPhrase: "client initiated close"
-                        ),
-                        promise: nil
-                    )
-                }
-            }
-
-            group.cancelAll()
+            // Verify that we don't see errors, specifically we don't want to see the outbound error
+            // (code 42, reason "client initiated close") being reported as if it came from the peer.
+            #expect(thrownErrors.isEmpty, "Unexpected error(s): \(thrownErrors)")
         }
-
-        // Get the errors caught by the client
-        let thrownErrors = await clientErrorHandler.getErrors()
-
-        // Verify that we don't see errors, specifically we don't want to see the outbound error
-        // (code 42, reason "client initiated close") being reported as if it came from the peer.
-        XCTAssertEqual(thrownErrors.count, 0, "Unexpected error(s): \(thrownErrors)")
     }
 
-    func testIdleTimeout() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testIdleTimeout() async throws {
         // Once the connection goes idle for longer than the negotiated max_idle_timeout,
         // SwiftNetwork times it out and reports ETIMEDOUT through the disconnected event. The
         // connection channel must act on that: go inactive and complete its close future.
         let idleTimeout: Duration = .seconds(2)
 
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) =
-            try await makeClientAndServerPair(
-                maxIdleTimeout: idleTimeout,
-                clientKeepAliveTime: nil  // No keepalives - we want idle timeout to fire
-            )
+        try await self.withIsolatedPair(
+            maxIdleTimeout: idleTimeout,
+            clientKeepAliveTime: nil  // No keepalives - we want idle timeout to fire
+        ) { _, serverChannel, serverMultiplexer, clientMultiplexer in
+            // The client's connection channel, captured from the stream channel's parent.
+            let connectionChannelBox = NIOLockedValueBox<(any Channel)?>(nil)
 
-        // The client's connection channel, captured from the stream channel's parent.
-        let connectionChannelBox = NIOLockedValueBox<(any Channel)?>(nil)
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            // Server task - answer one request, then leave the connection alone.
-            group.addTask {
-                for await serverConnection in serverMultiplexer.inboundConnections {
-                    for await stream in serverConnection.inboundStreams {
-                        try await stream.executeThenClose { inbound, outbound in
-                            for try await buffer in inbound {
-                                XCTAssertEqual(buffer, .init(string: "GET /foo"))
-                                try await outbound.write(.init(string: "<b>Success</b>"))
-                                outbound.finish()
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                // Server task - answer one request, then leave the connection alone.
+                group.addTask {
+                    for await serverConnection in serverMultiplexer.inboundConnections {
+                        for await stream in serverConnection.inboundStreams {
+                            try await stream.executeThenClose { inbound, outbound in
+                                for try await buffer in inbound {
+                                    #expect(buffer == .init(string: "GET /foo"))
+                                    try await outbound.write(.init(string: "<b>Success</b>"))
+                                    outbound.finish()
+                                }
                             }
+                            return
                         }
-                        return
                     }
                 }
-            }
 
-            // Create connection and make one request
-            let connection = try await clientMultiplexer.createNewConnection(
-                serverName: serverChannel.localAddress!.ipAddress!,
-                remoteAddress: serverChannel.localAddress!,
-                inboundStreamInitializer: { channel in
-                    channel.eventLoop.makeCompletedFuture { fatalError() }
-                }
-            )
+                // Create connection and make one request
+                let connection = try await clientMultiplexer.createNewConnection(
+                    serverName: serverChannel.localAddress!.ipAddress!,
+                    remoteAddress: serverChannel.localAddress!,
+                    inboundStreamInitializer: { channel in
+                        channel.eventLoop.makeCompletedFuture { fatalError() }
+                    }
+                )
 
-            let stream = try await connection.createBidirectionalStream { streamInitializer in
-                streamInitializer.channel.eventLoop.makeCompletedFuture {
-                    connectionChannelBox.withLockedValue { $0 = streamInitializer.channel.parent! }
-                    return try NIOAsyncChannel(
-                        wrappingChannelSynchronously: streamInitializer.channel,
-                        configuration: .init(
-                            isOutboundHalfClosureEnabled: true,
-                            inboundType: ByteBuffer.self,
-                            outboundType: ByteBuffer.self
+                let stream = try await connection.createBidirectionalStream { streamInitializer in
+                    streamInitializer.channel.eventLoop.makeCompletedFuture {
+                        connectionChannelBox.withLockedValue { $0 = streamInitializer.channel.parent! }
+                        return try NIOAsyncChannel(
+                            wrappingChannelSynchronously: streamInitializer.channel,
+                            configuration: .init(
+                                isOutboundHalfClosureEnabled: true,
+                                inboundType: ByteBuffer.self,
+                                outboundType: ByteBuffer.self
+                            )
                         )
-                    )
+                    }
                 }
+
+                try await stream.executeThenClose { inbound, outbound in
+                    try await outbound.write(.init(string: "GET /foo"))
+                    outbound.finish()
+
+                    for try await buffer in inbound {
+                        #expect(buffer == .init(string: "<b>Success</b>"))
+                    }
+                }
+
+                try await group.waitForAll()
             }
 
-            try await stream.executeThenClose { inbound, outbound in
-                try await outbound.write(.init(string: "GET /foo"))
-                outbound.finish()
+            let connectionChannel = try #require(connectionChannelBox.withLockedValue { $0 })
 
-                for try await buffer in inbound {
-                    XCTAssertEqual(buffer, .init(string: "<b>Success</b>"))
-                }
-            }
-
-            try await group.waitForAll()
+            // Only the idle timeout can close the client's connectionChannel now. Use a separate timeout
+            // to ensure the connection closes at all.
+            let closed = try await trackChannelClose(of: connectionChannel, within: idleTimeout + .seconds(2))
+            #expect(closed, "Connection channel did not close after the idle timeout elapsed")
+            #expect(!connectionChannel.isActive, "Connection channel is still active after the idle timeout")
         }
-
-        let connectionChannel = try XCTUnwrap(connectionChannelBox.withLockedValue { $0 })
-
-        // Only the idle timeout can close the client's connectionChannel now. Use a separate timeout
-        // to ensure the connection closes at all.
-        let closed = try await trackChannelClose(of: connectionChannel, within: idleTimeout + .seconds(2))
-        XCTAssertTrue(closed, "Connection channel did not close after the idle timeout elapsed")
-        XCTAssertFalse(connectionChannel.isActive, "Connection channel is still active after the idle timeout")
     }
 
     // MARK: - Zero-length connection ID tests (RFC 9000 Section 5.1)
 
-    func testZeroLengthClientSCID() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testZeroLengthClientSCID() async throws {
         try await self.verifyPingPongWithCIDLengths(
             clientConnectionIDGenerator: QUICConnectionID.RandomGenerator(connectionIDLength: 0)
         )
     }
 
-    func testZeroLengthServerSCID() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testZeroLengthServerSCID() async throws {
         try await self.verifyPingPongWithCIDLengths(
             serverConnectionIDGenerator: QUICConnectionID.RandomGenerator(connectionIDLength: 0)
         )
     }
 
-    func testZeroLengthBothSCIDs() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testZeroLengthBothSCIDs() async throws {
         try await self.verifyPingPongWithCIDLengths(
             clientConnectionIDGenerator: QUICConnectionID.RandomGenerator(connectionIDLength: 0),
             serverConnectionIDGenerator: QUICConnectionID.RandomGenerator(connectionIDLength: 0)
         )
     }
 
-    func testCustomConnectionIDGenerator() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testCustomConnectionIDGenerator() async throws {
         struct PrefixedGenerator: QUICConnectionID.Generator {
             var connectionIDLength: Int = 8
             var counter: UInt8 = 0
@@ -770,7 +827,8 @@ final class IntegrationTests: XCTestCase {
         )
     }
 
-    func testServerAcceptsDCIDAsOwnSCID() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testServerAcceptsDCIDAsOwnSCID() async throws {
         // A generator where the server adopts the client's chosen DCID as its SCID.
         // This exercises the next(sourceConnectionID:destinationConnectionID:) path
         // with a generator that actually uses the parameters.
@@ -800,60 +858,61 @@ final class IntegrationTests: XCTestCase {
         )
     }
 
+    @available(anyAppleOS 27, *)
     private func verifyPingPongWithCIDLengths(
         clientConnectionIDGenerator: any QUICConnectionID.Generator = QUICConnectionID.RandomGenerator(),
         serverConnectionIDGenerator: any QUICConnectionID.Generator = QUICConnectionID.RandomGenerator()
     ) async throws {
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair(
+        try await self.withIsolatedPair(
             clientConnectionIDGenerator: clientConnectionIDGenerator,
             serverConnectionIDGenerator: serverConnectionIDGenerator
-        )
+        ) { _, serverChannel, serverMultiplexer, clientMultiplexer in
+            let connection = try await clientMultiplexer.createNewConnection(
+                serverName: serverChannel.localAddress!.ipAddress!,
+                remoteAddress: serverChannel.localAddress!,
+                inboundStreamInitializer: { channel in
+                    channel.eventLoop.makeCompletedFuture { fatalError() }
+                }
+            )
 
-        let connection = try await clientMultiplexer.createNewConnection(
-            serverName: serverChannel.localAddress!.ipAddress!,
-            remoteAddress: serverChannel.localAddress!,
-            inboundStreamInitializer: { channel in
-                channel.eventLoop.makeCompletedFuture { fatalError() }
-            }
-        )
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                for await connection in serverMultiplexer.inboundConnections {
-                    for await stream in connection.inboundStreams {
-                        try await stream.executeThenClose { inbound, outbound in
-                            for try await buffer in inbound {
-                                XCTAssertEqual(buffer, .init(string: "ping"))
-                                try await outbound.write(.init(string: "pong"))
-                                outbound.finish()
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await connection in serverMultiplexer.inboundConnections {
+                        for await stream in connection.inboundStreams {
+                            try await stream.executeThenClose { inbound, outbound in
+                                for try await buffer in inbound {
+                                    #expect(buffer == .init(string: "ping"))
+                                    try await outbound.write(.init(string: "pong"))
+                                    outbound.finish()
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            let stream = try await connection.createBidirectionalStream { streamInitializer in
-                streamInitializer.channel.eventLoop.makeCompletedFuture {
-                    try NIOAsyncChannel(
-                        wrappingChannelSynchronously: streamInitializer.channel,
-                        configuration: .init(
-                            isOutboundHalfClosureEnabled: true,
-                            inboundType: ByteBuffer.self,
-                            outboundType: ByteBuffer.self
+                let stream = try await connection.createBidirectionalStream { streamInitializer in
+                    streamInitializer.channel.eventLoop.makeCompletedFuture {
+                        try NIOAsyncChannel(
+                            wrappingChannelSynchronously: streamInitializer.channel,
+                            configuration: .init(
+                                isOutboundHalfClosureEnabled: true,
+                                inboundType: ByteBuffer.self,
+                                outboundType: ByteBuffer.self
+                            )
                         )
-                    )
+                    }
                 }
-            }
-            try await stream.executeThenClose { inbound, outbound in
-                try await outbound.write(.init(string: "ping"))
-                outbound.finish()
+                try await stream.executeThenClose { inbound, outbound in
+                    try await outbound.write(.init(string: "ping"))
+                    outbound.finish()
 
-                for try await buffer in inbound {
-                    XCTAssertEqual(buffer, .init(string: "pong"))
+                    for try await buffer in inbound {
+                        #expect(buffer == .init(string: "pong"))
+                    }
                 }
-            }
 
-            group.cancelAll()
+                group.cancelAll()
+            }
         }
     }
 }

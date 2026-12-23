@@ -19,9 +19,31 @@ import NIOCore
 import NIOPosix
 import NIOQUICHelpers
 import Synchronization
-import XCTest
+import Testing
 
 @testable import NIOQUIC
+
+/// Thread-safe failure collector for `ChannelInboundHandler` callbacks running on NIO event-loop
+/// threads outside the test's task. Tests assert `#expect(failures.failures.isEmpty)` on their own
+/// task after shutting down the channels/event loop group.
+@available(anyAppleOS 27, *)
+final class FailureRecorder: Sendable {
+    private let _failures = Mutex<[String]>([])
+
+    func record(_ message: String) {
+        self._failures.withLock { $0.append(message) }
+    }
+
+    func expect(_ condition: Bool, _ message: @autoclosure () -> String) {
+        if !condition {
+            self.record(message())
+        }
+    }
+
+    var failures: [String] {
+        self._failures.withLock { $0 }
+    }
+}
 
 /// Waits for incoming requests, ensure they match GET /foo, then responds with success. Refuses to do this more than once
 @available(anyAppleOS 27, *)
@@ -34,14 +56,19 @@ final class TestServerHandler: ChannelInboundHandler {
     private var done = false
     private var requestBuffer = ByteBuffer()
     private let expectedRequest = ByteBuffer(string: "GET /foo")
+    private let failures: FailureRecorder
+
+    init(failures: FailureRecorder) {
+        self.failures = failures
+    }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        XCTAssertTrue(self.done)
+        self.failures.expect(self.done, "TestServerHandler removed before completing request")
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         guard !self.done else {
-            XCTFail("received more request bytes than expected")
+            self.failures.record("received more request bytes than expected")
             return
         }
 
@@ -50,7 +77,10 @@ final class TestServerHandler: ChannelInboundHandler {
             return
         }
 
-        XCTAssertEqual(self.requestBuffer, self.expectedRequest)
+        self.failures.expect(
+            self.requestBuffer == self.expectedRequest,
+            "Expected request \(self.expectedRequest), got \(self.requestBuffer)"
+        )
         context.writeAndFlush(self.wrapOutboundOut(.init(string: "<b>Success</b>")), promise: nil)
         context.close(mode: .output, promise: nil)
         self.done = true
@@ -74,9 +104,11 @@ final class TestClientHandler: ChannelInboundHandler {
     private let expectResponse: Bool
     private var responseBuffer = ByteBuffer()
     private let expectedResponse = ByteBuffer(string: "<b>Success</b>")
+    private let failures: FailureRecorder
 
-    init(expectResponse: Bool) {
+    init(expectResponse: Bool, failures: FailureRecorder) {
         self.expectResponse = expectResponse
+        self.failures = failures
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -89,8 +121,11 @@ final class TestClientHandler: ChannelInboundHandler {
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        XCTAssertTrue(self.sentRequest)
-        XCTAssertEqual(self.gotResponse, self.expectResponse)
+        self.failures.expect(self.sentRequest, "TestClientHandler removed without sending request")
+        self.failures.expect(
+            self.gotResponse == self.expectResponse,
+            "Expected gotResponse == \(self.expectResponse), got \(self.gotResponse)"
+        )
     }
 
     func channelActive(context: ChannelHandlerContext) {
@@ -108,7 +143,7 @@ final class TestClientHandler: ChannelInboundHandler {
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         guard self.sentRequest else {
-            XCTFail("received more response bytes than expected")
+            self.failures.record("received more response bytes than expected")
             return
         }
 
@@ -117,7 +152,10 @@ final class TestClientHandler: ChannelInboundHandler {
             return
         }
 
-        XCTAssertEqual(self.responseBuffer, self.expectedResponse)
+        self.failures.expect(
+            self.responseBuffer == self.expectedResponse,
+            "Expected response \(self.expectedResponse), got \(self.responseBuffer)"
+        )
         self.gotResponse = true
 
         context.fireChannelRead(data)
@@ -183,20 +221,22 @@ final class TestConnectionIDCycleServerHandler: ChannelInboundHandler {
     private let expectedRequest = ByteBuffer(string: "GET /foo")
     private let shutdownBuffer = ByteBuffer(string: "GET /bye")  // same number of bytes
     private let connectionIDSideChannel: ConnectionIDSideChannel
+    private let failures: FailureRecorder
 
-    init(connectionIDSideChannel: ConnectionIDSideChannel) {
+    init(connectionIDSideChannel: ConnectionIDSideChannel, failures: FailureRecorder) {
         self.connectionIDSideChannel = connectionIDSideChannel
+        self.failures = failures
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        XCTAssertTrue(self.done)
-        XCTAssertTrue(self.retiredConnectionID)
+        self.failures.expect(self.done, "TestConnectionIDCycleServerHandler removed before done")
+        self.failures.expect(self.retiredConnectionID, "TestConnectionIDCycleServerHandler never retired CID")
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         guard !self.done else {
             let unwrappedData = self.unwrapInboundIn(data)
-            XCTFail("received more request bytes than expected: '\(String(buffer: unwrappedData))'")
+            self.failures.record("received more request bytes than expected: '\(String(buffer: unwrappedData))'")
             return
         }
 
@@ -212,7 +252,7 @@ final class TestConnectionIDCycleServerHandler: ChannelInboundHandler {
             context.close(mode: .output, promise: nil)
             self.done = true
         } else {
-            XCTFail("unexpected message")
+            self.failures.record("unexpected message")
         }
 
         // Got a full message, reset buffer.
@@ -284,9 +324,11 @@ final class TestConnectionIDCycleClientHandler: ChannelInboundHandler {
     private let expectedResponse = ByteBuffer(string: "<b>Success</b>")
 
     private let driver: ConnectionIDCycleDriver
+    private let failures: FailureRecorder
 
-    init(driver: ConnectionIDCycleDriver) {
+    init(driver: ConnectionIDCycleDriver, failures: FailureRecorder) {
         self.driver = driver
+        self.failures = failures
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -299,8 +341,8 @@ final class TestConnectionIDCycleClientHandler: ChannelInboundHandler {
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        XCTAssertTrue(self.sentInitialRequest)
-        XCTAssertTrue(self.driver.isDone)
+        self.failures.expect(self.sentInitialRequest, "TestConnectionIDCycleClientHandler never sent initial request")
+        self.failures.expect(self.driver.isDone, "TestConnectionIDCycleClientHandler removed before driver done")
     }
 
     func channelActive(context: ChannelHandlerContext) {
@@ -325,7 +367,7 @@ final class TestConnectionIDCycleClientHandler: ChannelInboundHandler {
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         guard self.sentInitialRequest else {
-            XCTFail("receive response without request")
+            self.failures.record("receive response without request")
             return
         }
 
@@ -334,7 +376,10 @@ final class TestConnectionIDCycleClientHandler: ChannelInboundHandler {
             return
         }
 
-        XCTAssertEqual(self.responseBuffer, self.expectedResponse)
+        self.failures.expect(
+            self.responseBuffer == self.expectedResponse,
+            "Expected response \(self.expectedResponse), got \(self.responseBuffer)"
+        )
 
         if self.driver.isDone {
             context.writeAndFlush(self.wrapOutboundOut(self.finalReqestBuffer), promise: nil)
@@ -395,9 +440,11 @@ final class TestProtocolViolationClientHandler: ChannelInboundHandler {
 
     private var anyRandomNumberGenerator: any RandomNumberGenerator = SystemRandomNumberGenerator()
     private let scidX: QUICConnectionID
+    private let failures: FailureRecorder
 
-    init() {
+    init(failures: FailureRecorder) {
         self.scidX = QUICConnectionID.random(using: &anyRandomNumberGenerator)
+        self.failures = failures
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -414,7 +461,7 @@ final class TestProtocolViolationClientHandler: ChannelInboundHandler {
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        XCTAssertTrue(self.announcedSCID, "Did not reach the SCID announcement step")
+        self.failures.expect(self.announcedSCID, "Did not reach the SCID announcement step")
     }
 
     private func sendInitialRequest() {
@@ -465,9 +512,14 @@ final class TestBufferedDeletionServerHandler: ChannelInboundHandler {
     private var requestBuffer = ByteBuffer()
     private let expectedRequest = ByteBuffer(string: "GET /foo")
     private let shutdownBuffer = ByteBuffer(string: "GET /bye")
+    private let failures: FailureRecorder
+
+    init(failures: FailureRecorder) {
+        self.failures = failures
+    }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        XCTAssertTrue(self.done)
+        self.failures.expect(self.done, "TestBufferedDeletionServerHandler removed before done")
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -483,7 +535,10 @@ final class TestBufferedDeletionServerHandler: ChannelInboundHandler {
             context.close(mode: .output, promise: nil)
             self.done = true
         } else {
-            XCTAssertEqual(self.requestBuffer, self.expectedRequest)
+            self.failures.expect(
+                self.requestBuffer == self.expectedRequest,
+                "Expected request \(self.expectedRequest), got \(self.requestBuffer)"
+            )
             context.writeAndFlush(self.wrapOutboundOut(.init(string: "<b>Success</b>")), promise: nil)
         }
 
@@ -569,9 +624,11 @@ final class TestBufferedDeletionClientHandler: ChannelInboundHandler {
     private let expectedResponse = ByteBuffer(string: "<b>Success</b>")
 
     private let driver: BufferedDeletionDriver
+    private let failures: FailureRecorder
 
-    init(driver: BufferedDeletionDriver) {
+    init(driver: BufferedDeletionDriver, failures: FailureRecorder) {
         self.driver = driver
+        self.failures = failures
     }
 
     // MARK: Channel lifecycle
@@ -589,7 +646,7 @@ final class TestBufferedDeletionClientHandler: ChannelInboundHandler {
 
     func handlerRemoved(context: ChannelHandlerContext) {
         guard self.driver.isShuttingDown else {
-            XCTFail("Handler removed before completing the buffered deletion flow")
+            self.failures.record("Handler removed before completing the buffered deletion flow")
             return
         }
     }
@@ -610,7 +667,10 @@ final class TestBufferedDeletionClientHandler: ChannelInboundHandler {
         guard self.responseBuffer.readableBytes >= self.expectedResponse.readableBytes else {
             return
         }
-        XCTAssertEqual(self.responseBuffer, self.expectedResponse)
+        self.failures.expect(
+            self.responseBuffer == self.expectedResponse,
+            "Expected response \(self.expectedResponse), got \(self.responseBuffer)"
+        )
         self.responseBuffer.clear()
 
         // Progress state.
@@ -642,7 +702,7 @@ final class TestBufferedDeletionClientHandler: ChannelInboundHandler {
             promise: nil
         )
         let initialSCIDs = result.withLockedValue { $0 }
-        XCTAssertFalse(initialSCIDs.isEmpty, "Expected at least one initial SCID")
+        self.failures.expect(!initialSCIDs.isEmpty, "Expected at least one initial SCID")
         self.driver.initialSCIDs = initialSCIDs
 
         context.channel.parent!.triggerUserOutboundEvent(
@@ -780,14 +840,16 @@ final class StreamingServerHandler: ChannelInboundHandler {
 
     private var chunk: ByteBuffer
     private var chunkCount: Int
+    private let failures: FailureRecorder
 
-    init(chunkSize: Int, chunkCount: Int) {
+    init(chunkSize: Int, chunkCount: Int, failures: FailureRecorder) {
         self.chunk = ByteBuffer(repeating: Character("a").asciiValue!, count: chunkSize)
         self.chunkCount = chunkCount
+        self.failures = failures
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        XCTAssertTrue(self.done)
+        self.failures.expect(self.done, "StreamingServerHandler removed before completing request")
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -800,11 +862,14 @@ final class StreamingServerHandler: ChannelInboundHandler {
         }
 
         guard !self.done else {
-            XCTFail("Unexpected second request")
+            self.failures.record("Unexpected second request")
             return
         }
 
-        XCTAssertEqual(self.requestBuffer, self.expectedRequestBuffer)
+        self.failures.expect(
+            self.requestBuffer == self.expectedRequestBuffer,
+            "Expected request \(self.expectedRequestBuffer), got \(self.requestBuffer)"
+        )
 
         // Send the chunks.
         for _ in 0..<self.chunkCount {
@@ -838,9 +903,11 @@ final class StreamingClientHandler: ChannelInboundHandler {
     private let expectedBytes: Int
     private var receivedBytes: Int = 0
     private var buffer = ByteBuffer()
+    private let failures: FailureRecorder
 
-    init(chunkSize: Int, chunkCount: Int) {
+    init(chunkSize: Int, chunkCount: Int, failures: FailureRecorder) {
         self.expectedBytes = (chunkSize * chunkCount) + "Success".count
+        self.failures = failures
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -853,8 +920,11 @@ final class StreamingClientHandler: ChannelInboundHandler {
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        XCTAssertTrue(self.sentRequest)
-        XCTAssertEqual(self.expectedBytes, self.receivedBytes)
+        self.failures.expect(self.sentRequest, "StreamingClientHandler removed without sending request")
+        self.failures.expect(
+            self.expectedBytes == self.receivedBytes,
+            "Expected \(self.expectedBytes) bytes, received \(self.receivedBytes)"
+        )
     }
 
     func channelActive(context: ChannelHandlerContext) {
@@ -872,15 +942,22 @@ final class StreamingClientHandler: ChannelInboundHandler {
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         guard self.sentRequest else {
-            XCTFail("Unexpected response")
+            self.failures.record("Unexpected response")
             return
         }
         var buffer = self.unwrapInboundIn(data)
         self.receivedBytes += buffer.readableBytes
         self.buffer.writeBuffer(&buffer)
         if self.receivedBytes == self.expectedBytes {
-            let str = String(buffer: self.buffer)
-            XCTAssert(str.hasSuffix("Success"), "Received unexpected response: \(str)")
+            let suffixLength = "Success".utf8.count
+            let suffix = self.buffer.getString(
+                at: self.buffer.writerIndex - suffixLength,
+                length: suffixLength
+            )
+            self.failures.expect(
+                suffix == "Success",
+                "Received unexpected response suffix: \(suffix ?? "<nil>")"
+            )
         }
         self.gotResponse = true
 
@@ -889,8 +966,8 @@ final class StreamingClientHandler: ChannelInboundHandler {
 }
 
 // These integration tests use the nio interfaces rather than async ones
-@available(anyAppleOS 27, *)
-final class SyncIntegrationTests: XCTestCase {
+@Suite(.timeLimit(.minutes(5)))
+struct SyncIntegrationTests {
 
     func getChannelLoggers() -> (serverLogger: Logger, clientLogger: Logger) {
         var clientLogger = Logger(label: "Client")
@@ -900,261 +977,73 @@ final class SyncIntegrationTests: XCTestCase {
         return (serverLogger, clientLogger)
     }
 
-    func testHTTP09Requests() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let requestCount = 32
-        let host = "127.0.0.1"
-        let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
+    private func withEventLoopGroup(
+        numberOfThreads: Int = 1,
+        _ body: (MultiThreadedEventLoopGroup) async throws -> Void
+    ) async throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: numberOfThreads)
+        do {
+            try await body(group)
+            try await group.shutdownGracefully()
+        } catch {
+            try? await group.shutdownGracefully()
+            throw error
+        }
+    }
 
-        let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
+    @available(anyAppleOS 27, *)
+    @Test func testHTTP09Requests() async throws {
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let requestCount = 32
+            let host = "127.0.0.1"
+            let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
 
-        // We'll use this promise to assert that the server-side request stream channel is properly closed
-        let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
-        let serverRequestStreamClosedCount = NIOLockedValueBox(0)
+            let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
 
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.closeFuture.whenSuccess {
-                        let closedCount = serverRequestStreamClosedCount.withLockedValue {
-                            $0 += 1
-                            return $0
-                        }
-                        if closedCount == requestCount {
-                            allServerRequestStreamsClosedPromise.succeed()
-                        }
-                    }
-                    try streamChannel.pipeline.syncOperations.addHandler(TestServerHandler())
-                }
-            },
-            noMoreConnections: {
-                noMoreConnectionsPromise.succeed()
-            }
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
+            // We'll use this promise to assert that the server-side request stream channel is properly closed
+            let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
+            let serverRequestStreamClosedCount = NIOLockedValueBox(0)
 
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, _ in
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
                     connectionChannel.eventLoop.makeSucceededVoidFuture()
                 },
                 inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
-            )
-        }.get()
-
-        let clientCloseFutures: [EventLoopFuture<Void>] = (0..<requestCount).map { requestNumber in
-            let streamID: NIOLoopBoundBox<UInt64> = NIOLoopBoundBox.makeBoxSendingValue(
-                0,
-                eventLoop: clientConnectionChannel.eventLoop
-            )
-
-            let streamChannel = streamCreator.createBidirectionalStream { streamInitializer in
-                streamID.value = streamInitializer.streamID.rawValue
-                XCTAssertEqual(streamInitializer.streamID.type, .clientInitiatedBidirectional)
-                XCTAssertEqual(streamInitializer.streamID.rawValue, streamIDs[requestNumber])
-                return streamInitializer.channel.eventLoop.makeCompletedFuture {
-                    try streamInitializer.channel.pipeline.syncOperations.addHandler(
-                        TestClientHandler(expectResponse: true)
-                    )
-                    return streamInitializer.channel
-                }
-            }
-
-            return streamChannel.flatMap {
-                $0.closeFuture
-            }
-        }
-
-        // Each request channel should self-close after getting a response. Let's wait for them to close.
-        for result in clientCloseFutures {
-            try await result.get()
-        }
-        // The server sides request stream should also self-close after writing the response
-        try await allServerRequestStreamsClosedPromise.futureResult.get()
-
-        // Now lets close the server.
-        try await serverChannel.close()
-        // The noMoreConnections callback should be called now.
-        try await noMoreConnectionsPromise.futureResult.get()
-    }
-
-    func testManyHTTP09RequestStreams() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let requestCount = 2000
-        let host = "127.0.0.1"
-        let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
-
-        let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
-
-        // We'll use this promise to assert that the server-side request stream channel is properly closed
-        let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
-        let serverRequestStreamClosedCount = NIOLockedValueBox(0)
-
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.closeFuture.whenSuccess {
-                        let closedCount = serverRequestStreamClosedCount.withLockedValue {
-                            $0 += 1
-                            return $0
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        streamChannel.closeFuture.whenSuccess {
+                            let closedCount = serverRequestStreamClosedCount.withLockedValue {
+                                $0 += 1
+                                return $0
+                            }
+                            if closedCount == requestCount {
+                                allServerRequestStreamsClosedPromise.succeed()
+                            }
                         }
-                        if closedCount == requestCount {
-                            allServerRequestStreamsClosedPromise.succeed()
-                        }
+                        try streamChannel.pipeline.syncOperations.addHandler(TestServerHandler(failures: failures))
                     }
-                    try streamChannel.pipeline.syncOperations.addHandler(TestServerHandler())
-                }
-            },
-            noMoreConnections: {
-                noMoreConnectionsPromise.succeed()
-            }
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, _ in
-                    connectionChannel.eventLoop.makeSucceededVoidFuture()
                 },
-                inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
+                noMoreConnections: {
+                    noMoreConnectionsPromise.succeed()
                 }
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
             )
-        }.get()
-
-        var clientCloseFutures: [EventLoopFuture<Void>] = []
-        for requestNumber in (0..<requestCount) {
-            let streamID: NIOLoopBoundBox<UInt64> = NIOLoopBoundBox.makeBoxSendingValue(
-                0,
-                eventLoop: clientConnectionChannel.eventLoop
-            )
-            let streamChannelFuture = streamCreator.createBidirectionalStream { streamInitializer in
-                streamID.value = streamInitializer.streamID.rawValue
-                XCTAssertEqual(streamInitializer.streamID.type, .clientInitiatedBidirectional)
-                XCTAssertEqual(streamInitializer.streamID.rawValue, streamIDs[requestNumber])
-                return streamInitializer.channel.eventLoop.makeCompletedFuture {
-                    try streamInitializer.channel.pipeline.syncOperations.addHandler(
-                        TestClientHandler(expectResponse: true)
-                    )
-                    return streamInitializer.channel
-                }
-            }
-
-            let streamChannel = try await streamChannelFuture.get()
-            clientCloseFutures.append(streamChannel.closeFuture)
-        }
-
-        // Each request channel should self-close after getting a response. Let's wait for them to close.
-        for result in clientCloseFutures {
-            try await result.get()
-        }
-        // The server sides request stream should also self-close after writing the response
-        try await allServerRequestStreamsClosedPromise.futureResult.get()
-
-        // Now lets close the server.
-        try await serverChannel.close()
-        // The noMoreConnections callback should be called now.
-        try await noMoreConnectionsPromise.futureResult.get()
-    }
-
-    func testHTTP09Streaming() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let requestCount = 32
-        let host = "127.0.0.1"
-        let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
-
-        let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
-
-        let chunkSize: Int = 1024 * 1024 / 10
-        let chunks: Int = 50
-
-        // We'll use this promise to assert that the server-side request stream channel is properly closed
-        let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
-        let serverRequestStreamClosedCount = NIOLockedValueBox(0)
-
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.closeFuture.whenSuccess {
-                        let closedCount = serverRequestStreamClosedCount.withLockedValue {
-                            $0 += 1
-                            return $0
-                        }
-                        if closedCount == requestCount {
-                            allServerRequestStreamsClosedPromise.succeed()
-                        }
-                    }
-                    try streamChannel.pipeline.syncOperations.addHandler(
-                        StreamingServerHandler(chunkSize: chunkSize, chunkCount: chunks)
-                    )
-                }
-            },
-            noMoreConnections: {
-                noMoreConnectionsPromise.succeed()
-            }
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (_, streamCreator) = try await clientChannel.pipeline.handler(type: QUICHandler<QUICStreamChannels>.self)
             .flatMap {
                 quicHandler in
                 quicHandler.createOutboundConnection(
@@ -1169,87 +1058,104 @@ final class SyncIntegrationTests: XCTestCase {
                 )
             }.get()
 
-        let clientCloseFutures: [EventLoopFuture<Void>] = (0..<requestCount).map { requestNumber in
-            let streamChannel = streamCreator.createBidirectionalStream { streamInitializer in
-                XCTAssertEqual(streamInitializer.streamID.type, .clientInitiatedBidirectional)
-                XCTAssertEqual(streamInitializer.streamID.rawValue, streamIDs[requestNumber])
-                return streamInitializer.channel.eventLoop.makeCompletedFuture {
-                    try streamInitializer.channel.pipeline.syncOperations.addHandler(
-                        StreamingClientHandler(chunkSize: chunkSize, chunkCount: chunks)
+            let clientCloseFutures: [EventLoopFuture<Void>] = (0..<requestCount).map { requestNumber in
+                let streamID: NIOLoopBoundBox<UInt64> = NIOLoopBoundBox.makeBoxSendingValue(
+                    0,
+                    eventLoop: clientConnectionChannel.eventLoop
+                )
+
+                let streamChannel = streamCreator.createBidirectionalStream { streamInitializer in
+                    streamID.value = streamInitializer.streamID.rawValue
+                    failures.expect(
+                        streamInitializer.streamID.type == .clientInitiatedBidirectional,
+                        "Expected clientInitiatedBidirectional"
                     )
-                    return streamInitializer.channel
+                    failures.expect(
+                        streamInitializer.streamID.rawValue == streamIDs[requestNumber],
+                        "Expected streamID \(streamIDs[requestNumber]), got \(streamInitializer.streamID.rawValue)"
+                    )
+                    return streamInitializer.channel.eventLoop.makeCompletedFuture {
+                        try streamInitializer.channel.pipeline.syncOperations.addHandler(
+                            TestClientHandler(expectResponse: true, failures: failures)
+                        )
+                        return streamInitializer.channel
+                    }
+                }
+
+                return streamChannel.flatMap {
+                    $0.closeFuture
                 }
             }
-            return streamChannel.flatMap { $0.closeFuture }
-        }
 
-        // Each request channel should self-close after getting a response. Let's wait for them to close.
-        for result in clientCloseFutures {
-            try await result.get()
-        }
-        // The server sides request stream should also self-close after writing the response
-        try await allServerRequestStreamsClosedPromise.futureResult.get()
+            // Each request channel should self-close after getting a response. Let's wait for them to close.
+            for result in clientCloseFutures {
+                try await result.get()
+            }
+            // The server sides request stream should also self-close after writing the response
+            try await allServerRequestStreamsClosedPromise.futureResult.get()
 
-        // Now lets close the server.
-        try await serverChannel.close()
-        // The noMoreConnections callback should be called now.
-        try await noMoreConnectionsPromise.futureResult.get()
+            // Now lets close the server.
+            try await serverChannel.close()
+            // The noMoreConnections callback should be called now.
+            try await noMoreConnectionsPromise.futureResult.get()
+        }
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
     }
 
-    func testHTTP09ManyStreamsStreaming() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let requestCount = 2000
-        let host = "127.0.0.1"
-        let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
+    @available(anyAppleOS 27, *)
+    @Test func testManyHTTP09RequestStreams() async throws {
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup(numberOfThreads: 2) { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            // 256 streams with default initialMaxStreamsBidi = 8 exercises repeated MAX_STREAMS refills.
+            let requestCount = 256
+            let host = "127.0.0.1"
+            let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
 
-        let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
+            let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
 
-        let chunkSize: Int = 32
-        let chunks: Int = 5
+            // We'll use this promise to assert that the server-side request stream channel is properly closed
+            let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
+            let serverRequestStreamClosedCount = NIOLockedValueBox(0)
 
-        // We'll use this promise to assert that the server-side request stream channel is properly closed
-        let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
-        let serverRequestStreamClosedCount = NIOLockedValueBox(0)
-
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.closeFuture.whenSuccess {
-                        let closedCount = serverRequestStreamClosedCount.withLockedValue {
-                            $0 += 1
-                            return $0
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
+                    connectionChannel.eventLoop.makeSucceededVoidFuture()
+                },
+                inboundStreamInitializer: { streamChannel in
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        streamChannel.closeFuture.whenSuccess {
+                            let closedCount = serverRequestStreamClosedCount.withLockedValue {
+                                $0 += 1
+                                return $0
+                            }
+                            if closedCount == requestCount {
+                                allServerRequestStreamsClosedPromise.succeed()
+                            }
                         }
-                        if closedCount == requestCount {
-                            allServerRequestStreamsClosedPromise.succeed()
-                        }
+                        try streamChannel.pipeline.syncOperations.addHandler(TestServerHandler(failures: failures))
                     }
-                    try streamChannel.pipeline.syncOperations.addHandler(
-                        StreamingServerHandler(chunkSize: chunkSize, chunkCount: chunks)
-                    )
+                },
+                noMoreConnections: {
+                    noMoreConnectionsPromise.succeed()
                 }
-            },
-            noMoreConnections: {
-                noMoreConnectionsPromise.succeed()
-            }
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
 
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
 
-        let (_, streamCreator) = try await clientChannel.pipeline.handler(type: QUICHandler<QUICStreamChannels>.self)
+            let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
+            )
             .flatMap {
                 quicHandler in
                 quicHandler.createOutboundConnection(
@@ -1264,474 +1170,554 @@ final class SyncIntegrationTests: XCTestCase {
                 )
             }.get()
 
-        var clientCloseFutures: [EventLoopFuture<Void>] = []
-        for requestNumber in (0..<requestCount) {
-            let streamChannelFuture = streamCreator.createBidirectionalStream { streamInitializer in
-                XCTAssertEqual(streamInitializer.streamID.type, .clientInitiatedBidirectional)
-                XCTAssertEqual(streamInitializer.streamID.rawValue, streamIDs[requestNumber])
-                return streamInitializer.channel.eventLoop.makeCompletedFuture {
-                    try streamInitializer.channel.pipeline.syncOperations.addHandler(
-                        StreamingClientHandler(chunkSize: chunkSize, chunkCount: chunks)
+            var clientCloseFutures: [EventLoopFuture<Void>] = []
+            for requestNumber in (0..<requestCount) {
+                let streamID: NIOLoopBoundBox<UInt64> = NIOLoopBoundBox.makeBoxSendingValue(
+                    0,
+                    eventLoop: clientConnectionChannel.eventLoop
+                )
+                let streamChannelFuture = streamCreator.createBidirectionalStream { streamInitializer in
+                    streamID.value = streamInitializer.streamID.rawValue
+                    failures.expect(
+                        streamInitializer.streamID.type == .clientInitiatedBidirectional,
+                        "Expected clientInitiatedBidirectional"
                     )
-                    return streamInitializer.channel
+                    failures.expect(
+                        streamInitializer.streamID.rawValue == streamIDs[requestNumber],
+                        "Expected streamID \(streamIDs[requestNumber]), got \(streamInitializer.streamID.rawValue)"
+                    )
+                    return streamInitializer.channel.eventLoop.makeCompletedFuture {
+                        try streamInitializer.channel.pipeline.syncOperations.addHandler(
+                            TestClientHandler(expectResponse: true, failures: failures)
+                        )
+                        return streamInitializer.channel
+                    }
                 }
+
+                let streamChannel = try await streamChannelFuture.get()
+                clientCloseFutures.append(streamChannel.closeFuture)
             }
 
-            let streamChannel = try await streamChannelFuture.get()
-            clientCloseFutures.append(streamChannel.closeFuture)
-        }
+            // Each request channel should self-close after getting a response. Let's wait for them to close.
+            for result in clientCloseFutures {
+                try await result.get()
+            }
+            // The server sides request stream should also self-close after writing the response
+            try await allServerRequestStreamsClosedPromise.futureResult.get()
 
-        // Each request channel should self-close after getting a response. Let's wait for them to close.
-        for result in clientCloseFutures {
-            try await result.get()
+            // Now lets close the server.
+            try await serverChannel.close()
+            // The noMoreConnections callback should be called now.
+            try await noMoreConnectionsPromise.futureResult.get()
         }
-        // The server sides request stream should also self-close after writing the response
-        try await allServerRequestStreamsClosedPromise.futureResult.get()
-
-        // Now lets close the server.
-        try await serverChannel.close()
-        // The noMoreConnections callback should be called now.
-        try await noMoreConnectionsPromise.futureResult.get()
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
     }
 
-    func testConnectionError() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testHTTP09Streaming() async throws {
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup(numberOfThreads: 2) { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            // 8 streams x 2.5 MiB = 20 MiB total, exceeding both the 2 MiB default per-stream
+            // window and the 16 MiB default connection window.
+            let requestCount = 8
+            let host = "127.0.0.1"
+            let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
+
+            let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
+
+            let chunkSize: Int = 64 * 1024
+            let chunks: Int = 40
+
+            // We'll use this promise to assert that the server-side request stream channel is properly closed
+            let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
+            let serverRequestStreamClosedCount = NIOLockedValueBox(0)
+
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
+                    connectionChannel.eventLoop.makeSucceededVoidFuture()
+                },
+                inboundStreamInitializer: { streamChannel in
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        streamChannel.closeFuture.whenSuccess {
+                            let closedCount = serverRequestStreamClosedCount.withLockedValue {
+                                $0 += 1
+                                return $0
+                            }
+                            if closedCount == requestCount {
+                                allServerRequestStreamsClosedPromise.succeed()
+                            }
+                        }
+                        try streamChannel.pipeline.syncOperations.addHandler(
+                            StreamingServerHandler(chunkSize: chunkSize, chunkCount: chunks, failures: failures)
+                        )
+                    }
+                },
+                noMoreConnections: {
+                    noMoreConnectionsPromise.succeed()
+                }
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (_, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
+            )
+            .flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, _ in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
+                )
+            }.get()
+
+            let clientCloseFutures: [EventLoopFuture<Void>] = (0..<requestCount).map { requestNumber in
+                let streamChannel = streamCreator.createBidirectionalStream { streamInitializer in
+                    failures.expect(
+                        streamInitializer.streamID.type == .clientInitiatedBidirectional,
+                        "Expected clientInitiatedBidirectional"
+                    )
+                    failures.expect(
+                        streamInitializer.streamID.rawValue == streamIDs[requestNumber],
+                        "Expected streamID \(streamIDs[requestNumber]), got \(streamInitializer.streamID.rawValue)"
+                    )
+                    return streamInitializer.channel.eventLoop.makeCompletedFuture {
+                        try streamInitializer.channel.pipeline.syncOperations.addHandler(
+                            StreamingClientHandler(chunkSize: chunkSize, chunkCount: chunks, failures: failures)
+                        )
+                        return streamInitializer.channel
+                    }
+                }
+                return streamChannel.flatMap { $0.closeFuture }
+            }
+
+            // Each request channel should self-close after getting a response. Let's wait for them to close.
+            for result in clientCloseFutures {
+                try await result.get()
+            }
+            // The server sides request stream should also self-close after writing the response
+            try await allServerRequestStreamsClosedPromise.futureResult.get()
+
+            // Now lets close the server.
+            try await serverChannel.close()
+            // The noMoreConnections callback should be called now.
+            try await noMoreConnectionsPromise.futureResult.get()
+        }
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func testHTTP09ManyStreamsStreaming() async throws {
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup(numberOfThreads: 2) { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            // 256 streams with default initialMaxStreamsBidi = 8 exercises repeated MAX_STREAMS refills.
+            let requestCount = 256
+            let host = "127.0.0.1"
+            let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
+
+            let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
+
+            let chunkSize: Int = 32
+            let chunks: Int = 5
+
+            // We'll use this promise to assert that the server-side request stream channel is properly closed
+            let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
+            let serverRequestStreamClosedCount = NIOLockedValueBox(0)
+
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
+                    connectionChannel.eventLoop.makeSucceededVoidFuture()
+                },
+                inboundStreamInitializer: { streamChannel in
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        streamChannel.closeFuture.whenSuccess {
+                            let closedCount = serverRequestStreamClosedCount.withLockedValue {
+                                $0 += 1
+                                return $0
+                            }
+                            if closedCount == requestCount {
+                                allServerRequestStreamsClosedPromise.succeed()
+                            }
+                        }
+                        try streamChannel.pipeline.syncOperations.addHandler(
+                            StreamingServerHandler(chunkSize: chunkSize, chunkCount: chunks, failures: failures)
+                        )
+                    }
+                },
+                noMoreConnections: {
+                    noMoreConnectionsPromise.succeed()
+                }
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (_, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
+            )
+            .flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, _ in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
+                )
+            }.get()
+
+            var clientCloseFutures: [EventLoopFuture<Void>] = []
+            for requestNumber in (0..<requestCount) {
+                let streamChannelFuture = streamCreator.createBidirectionalStream { streamInitializer in
+                    failures.expect(
+                        streamInitializer.streamID.type == .clientInitiatedBidirectional,
+                        "Expected clientInitiatedBidirectional"
+                    )
+                    failures.expect(
+                        streamInitializer.streamID.rawValue == streamIDs[requestNumber],
+                        "Expected streamID \(streamIDs[requestNumber]), got \(streamInitializer.streamID.rawValue)"
+                    )
+                    return streamInitializer.channel.eventLoop.makeCompletedFuture {
+                        try streamInitializer.channel.pipeline.syncOperations.addHandler(
+                            StreamingClientHandler(chunkSize: chunkSize, chunkCount: chunks, failures: failures)
+                        )
+                        return streamInitializer.channel
+                    }
+                }
+
+                let streamChannel = try await streamChannelFuture.get()
+                clientCloseFutures.append(streamChannel.closeFuture)
+            }
+
+            // Each request channel should self-close after getting a response. Let's wait for them to close.
+            for result in clientCloseFutures {
+                try await result.get()
+            }
+            // The server sides request stream should also self-close after writing the response
+            try await allServerRequestStreamsClosedPromise.futureResult.get()
+
+            // Now lets close the server.
+            try await serverChannel.close()
+            // The noMoreConnections callback should be called now.
+            try await noMoreConnectionsPromise.futureResult.get()
+        }
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func testConnectionError() async throws {
         // NOTE: This test actually closes the connection with a APPLICATION_CLOSE frame
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let host = "127.0.0.1"
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let host = "127.0.0.1"
 
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.parent?.triggerUserOutboundEvent(
-                        NIOQUICHelpers.QUICCloseConnectionEvent(
-                            code: NIOQUICHelpers.QUICApplicationErrorCode(10)!,
-                            reasonPhrase: "test"
-                        ),
-                        promise: nil
-                    )
-                }
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let errorCatcher = ErrorCatchingHandler(eventLoop: clientChannel.eventLoop)
-
-        let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, _ in
-                    connectionChannel.eventLoop.makeCompletedFuture {
-                        try connectionChannel.pipeline.syncOperations.addHandler(errorCatcher)
-                    }
-                },
-                inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
-            )
-        }.get()
-
-        let _ = streamCreator.createBidirectionalStream { streamInitializer in
-            XCTAssertEqual(streamInitializer.streamID.type, .clientInitiatedBidirectional)
-            return streamInitializer.channel.eventLoop.makeCompletedFuture {
-                try streamInitializer.channel.pipeline.syncOperations.addHandler(
-                    TestClientHandler(expectResponse: false)
-                )
-                return streamInitializer.channel
-            }
-        }
-
-        try await clientConnectionChannel.closeFuture.get()
-
-        // inspect the thrown errors. It's loop-bound so we need to jump onto the right loop first
-        let thrownErrors = try await clientConnectionChannel.eventLoop.submit { errorCatcher.thrownErrors.value }.get()
-        XCTAssertEqual(thrownErrors.count, 1)
-        let error = thrownErrors.first as? QUICConnectionError
-        XCTAssertEqual(error?.reason, "test")
-        XCTAssertEqual(error?.code, 10)
-
-        try await serverChannel.close()
-    }
-
-    func testResetStream() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let host = "127.0.0.1"
-
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.triggerUserOutboundEvent(
-                        NIOQUICHelpers.QUICResetStreamEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(10)!),
-                        promise: nil
-                    )
-                }
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, _ in
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
                     connectionChannel.eventLoop.makeSucceededVoidFuture()
                 },
                 inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        streamChannel.parent?.triggerUserOutboundEvent(
+                            NIOQUICHelpers.QUICCloseConnectionEvent(
+                                code: NIOQUICHelpers.QUICApplicationErrorCode(10)!,
+                                reasonPhrase: "test"
+                            ),
+                            promise: nil
+                        )
+                    }
+                },
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let errorCatcher = ErrorCatchingHandler(eventLoop: clientChannel.eventLoop)
+
+            let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
             )
-        }.get()
+            .flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, _ in
+                        connectionChannel.eventLoop.makeCompletedFuture {
+                            try connectionChannel.pipeline.syncOperations.addHandler(errorCatcher)
+                        }
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
+                )
+            }.get()
 
-        let errorCatcher = ErrorCatchingHandler(eventLoop: clientConnectionChannel.eventLoop)
+            let _ = streamCreator.createBidirectionalStream { streamInitializer in
+                failures.expect(
+                    streamInitializer.streamID.type == .clientInitiatedBidirectional,
+                    "Expected clientInitiatedBidirectional"
+                )
+                return streamInitializer.channel.eventLoop.makeCompletedFuture {
+                    try streamInitializer.channel.pipeline.syncOperations.addHandler(
+                        TestClientHandler(expectResponse: false, failures: failures)
+                    )
+                    return streamInitializer.channel
+                }
+            }
 
-        let requestStreamChannel = streamCreator.createBidirectionalStream { streamInitializer in
-            XCTAssertEqual(streamInitializer.streamID.rawValue, 0)
-            return streamInitializer.channel.pipeline.addHandler(errorCatcher).map { streamInitializer.channel }
+            try await clientConnectionChannel.closeFuture.get()
+
+            // inspect the thrown errors. It's loop-bound so we need to jump onto the right loop first
+            let thrownErrors = try await clientConnectionChannel.eventLoop.submit { errorCatcher.thrownErrors.value }
+                .get()
+            #expect(thrownErrors.count == 1)
+            let error = thrownErrors.first as? QUICConnectionError
+            #expect(error?.reason == "test")
+            #expect(error?.code == 10)
+
+            try await serverChannel.close()
         }
-        try await requestStreamChannel.flatMap { $0.writeAndFlush(ByteBuffer(string: "Hello")) }.get()
-
-        // Half-closure: the peer's RESET_STREAM only closes our receive side, so
-        // closeFuture won't fire. Wait for the reset stream error to surface, then close.
-        // TODO: re-enable once the follow-up PR surfaces peer RESET_STREAMs that
-        // land during the pipeline-init window. Currently under CI's timing the
-        // RESET arrives while the SM is still `.initializing`, so it stays
-        // stashed and no `QUICStreamResetError` reaches this handler — which
-        // means `anyErrorSeen` fires via its handlerRemoved fallback and
-        // throws, and the code-value assertions below can't be evaluated.
-        _ = try? await errorCatcher.anyErrorSeen.get()
-
-        // inspect the thrown errors. It's loop-bound so we need to jump onto the right loop first
-        let thrownErrors = try await clientConnectionChannel.eventLoop.submit { errorCatcher.thrownErrors.value }.get()
-        _ = thrownErrors
-        // XCTAssertEqual(thrownErrors.count, 1)
-        // XCTAssertEqual((thrownErrors.first as? QUICStreamResetError)?.code.rawValue, 10)
-
-        // TODO: as above — the request stream may already have been torn
-        // down by the time we get here since the deferred RESET path
-        // doesn't yet surface as `errorCaught`. Tolerate the
-        // already-closed case so this test still runs pre-follow-up.
-        _ = try? await requestStreamChannel.flatMap { $0.close() }.get()
-        try await serverChannel.close()
-        try await clientConnectionChannel.close()
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
     }
 
-    func testResetStreamRaceCondition() async throws {
+    @available(anyAppleOS 27, *)
+    @Test func testResetStream() async throws {
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let host = "127.0.0.1"
+
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
+                    connectionChannel.eventLoop.makeSucceededVoidFuture()
+                },
+                inboundStreamInitializer: { streamChannel in
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        streamChannel.triggerUserOutboundEvent(
+                            NIOQUICHelpers.QUICResetStreamEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(10)!),
+                            promise: nil
+                        )
+                    }
+                },
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
+            )
+            .flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, _ in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
+                )
+            }.get()
+
+            let errorCatcher = ErrorCatchingHandler(eventLoop: clientConnectionChannel.eventLoop)
+
+            let requestStreamChannel = streamCreator.createBidirectionalStream { streamInitializer in
+                failures.expect(
+                    streamInitializer.streamID.rawValue == 0,
+                    "Expected streamID 0, got \(streamInitializer.streamID.rawValue)"
+                )
+                return streamInitializer.channel.pipeline.addHandler(errorCatcher).map { streamInitializer.channel }
+            }
+            try await requestStreamChannel.flatMap { $0.writeAndFlush(ByteBuffer(string: "Hello")) }.get()
+
+            // Half-closure: the peer's RESET_STREAM only closes our receive side, so
+            // closeFuture won't fire. Wait for the reset stream error to surface, then close.
+            // TODO: re-enable once the follow-up PR surfaces peer RESET_STREAMs that
+            // land during the pipeline-init window. Currently under CI's timing the
+            // RESET arrives while the SM is still `.initializing`, so it stays
+            // stashed and no `QUICStreamResetError` reaches this handler — which
+            // means `anyErrorSeen` fires via its handlerRemoved fallback and
+            // throws, and the code-value assertions below can't be evaluated.
+            _ = try? await errorCatcher.anyErrorSeen.get()
+
+            // inspect the thrown errors. It's loop-bound so we need to jump onto the right loop first
+            let thrownErrors = try await clientConnectionChannel.eventLoop.submit { errorCatcher.thrownErrors.value }
+                .get()
+            _ = thrownErrors
+            // #expect(thrownErrors.count == 1)
+            // #expect((thrownErrors.first as? QUICStreamResetError)?.code.rawValue == 10)
+
+            // TODO: as above — the request stream may already have been torn
+            // down by the time we get here since the deferred RESET path
+            // doesn't yet surface as `errorCaught`. Tolerate the
+            // already-closed case so this test still runs pre-follow-up.
+            _ = try? await requestStreamChannel.flatMap { $0.close() }.get()
+            try await serverChannel.close()
+            try await clientConnectionChannel.close()
+        }
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func testResetStreamRaceCondition() async throws {
         // This test reproduces the race condition where a RESET_STREAM is received
         // but the stream disconnects before a read occurs, preventing error propagation.
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let host = "127.0.0.1"
 
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let host = "127.0.0.1"
-
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.triggerUserOutboundEvent(
-                        NIOQUICHelpers.QUICResetStreamEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(10)!),
-                        promise: nil
-                    )
-                }
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, _ in
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
                     connectionChannel.eventLoop.makeSucceededVoidFuture()
                 },
                 inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        streamChannel.triggerUserOutboundEvent(
+                            NIOQUICHelpers.QUICResetStreamEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(10)!),
+                            promise: nil
+                        )
+                    }
+                },
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
             )
-        }.get()
+            .flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, _ in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
+                )
+            }.get()
 
-        let errorCatcher = ErrorCatchingHandler(eventLoop: clientConnectionChannel.eventLoop)
+            let errorCatcher = ErrorCatchingHandler(eventLoop: clientConnectionChannel.eventLoop)
 
-        let requestStreamChannel = streamCreator.createBidirectionalStream { streamInitializer in
-            XCTAssertEqual(streamInitializer.streamID.rawValue, 0)
-            return streamInitializer.channel.pipeline.addHandler(errorCatcher).map { streamInitializer.channel }
+            let requestStreamChannel = streamCreator.createBidirectionalStream { streamInitializer in
+                failures.expect(
+                    streamInitializer.streamID.rawValue == 0,
+                    "Expected streamID 0, got \(streamInitializer.streamID.rawValue)"
+                )
+                return streamInitializer.channel.pipeline.addHandler(errorCatcher).map { streamInitializer.channel }
+            }
+
+            // Write data to trigger server's RESET_STREAM
+            try await requestStreamChannel.flatMap { $0.writeAndFlush(ByteBuffer(string: "Hello")) }.get()
+
+            // Wait for the RESET_STREAM error to surface on our pipeline.
+            // TODO: re-enable strict await once the follow-up PR surfaces peer
+            // RESET_STREAMs that land during the pipeline-init window; see the
+            // matching TODO in testResetStream.
+            _ = try? await errorCatcher.anyErrorSeen.get()
+
+            // Close immediately to trigger the race condition (before natural read propagation)
+            try await clientConnectionChannel.close().get()
+
+            // Also wait for request stream to close
+            try await requestStreamChannel.flatMap { $0.closeFuture }.get()
+
+            // Check if error was caught
+            let thrownErrors = try await clientConnectionChannel.eventLoop.submit { errorCatcher.thrownErrors.value }
+                .get()
+
+            // TODO: re-enable once the follow-up PR surfaces peer RESET_STREAMs that
+            // land during the pipeline-init window. Currently under CI's timing the
+            // RESET arrives while the SM is still `.initializing`, so it stays
+            // stashed and no `QUICStreamResetError` reaches this handler.
+            _ = thrownErrors
+            // #expect(thrownErrors.count >= 1, "RESET_STREAM error should have been caught before stream cleanup")
+            // #expect((thrownErrors.first as? QUICStreamResetError)?.code.rawValue == 10)
+
+            try await serverChannel.close()
         }
-
-        // Write data to trigger server's RESET_STREAM
-        try await requestStreamChannel.flatMap { $0.writeAndFlush(ByteBuffer(string: "Hello")) }.get()
-
-        // Wait for the RESET_STREAM error to surface on our pipeline.
-        // TODO: re-enable strict await once the follow-up PR surfaces peer
-        // RESET_STREAMs that land during the pipeline-init window; see the
-        // matching TODO in testResetStream.
-        _ = try? await errorCatcher.anyErrorSeen.get()
-
-        // Close immediately to trigger the race condition (before natural read propagation)
-        try await clientConnectionChannel.close().get()
-
-        // Also wait for request stream to close
-        try await requestStreamChannel.flatMap { $0.closeFuture }.get()
-
-        // Check if error was caught
-        let thrownErrors = try await clientConnectionChannel.eventLoop.submit { errorCatcher.thrownErrors.value }.get()
-
-        // TODO: re-enable once the follow-up PR surfaces peer RESET_STREAMs that
-        // land during the pipeline-init window. Currently under CI's timing the
-        // RESET arrives while the SM is still `.initializing`, so it stays
-        // stashed and no `QUICStreamResetError` reaches this handler.
-        _ = thrownErrors
-        // XCTAssertGreaterThanOrEqual(
-        //     thrownErrors.count,
-        //     1,
-        //     "RESET_STREAM error should have been caught before stream cleanup"
-        // )
-        // XCTAssertEqual((thrownErrors.first as? QUICStreamResetError)?.code.rawValue, 10)
-
-        try await serverChannel.close()
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
     }
 
-    func testStopSending() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let host = "127.0.0.1"
-        let loggers = getChannelLoggers()
+    @available(anyAppleOS 27, *)
+    @Test func testStopSending() async throws {
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let host = "127.0.0.1"
+            let loggers = getChannelLoggers()
 
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.triggerUserOutboundEvent(
-                        NIOQUICHelpers.QUICStopSendingEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(10)!),
-                        promise: nil
-                    )
-                }
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, streamCreator in
-                    connectionChannel.eventLoop.makeSucceededVoidFuture()
-                },
-                inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
-            )
-        }.get()
-
-        let errorCatcher = ErrorCatchingHandler(eventLoop: clientConnectionChannel.eventLoop)
-
-        let requestStreamChannel = streamCreator.createBidirectionalStream { streamInitializer in
-            XCTAssertEqual(streamInitializer.streamID.rawValue, 0)
-            return streamInitializer.channel.pipeline.addHandler(errorCatcher).map { streamInitializer.channel }
-        }
-        try await requestStreamChannel.flatMap { $0.writeAndFlush(ByteBuffer(string: "Hello")) }.get()
-
-        // Request stream will close itself with an error
-        try await requestStreamChannel.flatMap { $0.closeFuture }.get()
-
-        // inspect the thrown errors. It's loop-bound so we need to jump onto the right loop first
-        let thrownErrors = try await clientConnectionChannel.eventLoop.submit { errorCatcher.thrownErrors.value }.get()
-        XCTAssertEqual(thrownErrors.count, 1)
-        XCTAssertEqual((thrownErrors.first as? NIOQUICHelpers.QUICStopSendingError)?.code.rawValue, 10)
-
-        try await serverChannel.close()
-        try await clientConnectionChannel.close()
-    }
-
-    func testClientInitiatedUnidirectionalStreamStopSending() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let host = "127.0.0.1"
-        let loggers = getChannelLoggers()
-
-        // Server handler that sends STOP_SENDING on any inbound stream
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.triggerUserOutboundEvent(
-                        NIOQUICHelpers.QUICStopSendingEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(10)!),
-                        promise: nil
-                    )
-                }
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (clientConnectionChannel, clientStreamCreator) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        ).flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, _ in
-                    connectionChannel.eventLoop.makeSucceededVoidFuture()
-                },
-                inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
-            )
-        }.get()
-
-        // Client creates unidirectional stream, server receives and sends STOP_SENDING
-        let (streamChannel, errorCatcher) = try await clientStreamCreator.createUnidirectionalStream { streamParams in
-            // Create error catcher on the same event loop as the stream
-            let errorCatcher = ErrorCatchingHandler(eventLoop: streamParams.channel.eventLoop)
-            return streamParams.channel.pipeline.addHandler(errorCatcher).map { (streamParams.channel, errorCatcher) }
-        }.get()
-
-        // Write data to trigger server's STOP_SENDING
-        try await streamChannel.writeAndFlush(ByteBuffer(string: "Hello from client")).get()
-
-        // Wait for stream to close with error
-        try await streamChannel.closeFuture.get()
-
-        // Verify STOP_SENDING error was received
-        let clientErrors = try await streamChannel.eventLoop.submit { errorCatcher.thrownErrors.value }.get()
-        XCTAssertEqual(clientErrors.count, 1)
-        XCTAssertEqual((clientErrors.first as? NIOQUICHelpers.QUICStopSendingError)?.code.rawValue, 10)
-
-        try await serverChannel.close()
-        try await clientConnectionChannel.close()
-    }
-
-    func testServerInitiatedUnidirectionalStreamStopSending() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let host = "127.0.0.1"
-        let loggers = getChannelLoggers()
-
-        // Promise to receive the server connection channel
-        let serverConnectionPromise = eventLoopGroup.any().makePromise(of: (any Channel).self)
-        let serverConnectionActivePromise = eventLoopGroup.any().makePromise(of: Void.self)
-
-        let streamCreatorPromise = eventLoopGroup.any().makePromise(of: QUICStreamCreator.self)
-
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, streamCreator in
-                connectionChannel.eventLoop.makeCompletedFuture {
-                    try connectionChannel.pipeline.syncOperations.addHandler(
-                        ConnectionActiveHandler(activePromise: serverConnectionActivePromise)
-                    )
-                    streamCreatorPromise.succeed(streamCreator)
-                    serverConnectionPromise.succeed(connectionChannel)
-                }
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        // Client handler that sends STOP_SENDING on any inbound stream
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (clientConnectionChannel, _) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        ).flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, streamCreator in
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
                     connectionChannel.eventLoop.makeSucceededVoidFuture()
                 },
                 inboundStreamInitializer: { streamChannel in
@@ -1741,91 +1727,290 @@ final class SyncIntegrationTests: XCTestCase {
                             promise: nil
                         )
                     }
-                }
+                },
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
             )
-        }.get()
+            .flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, streamCreator in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
+                )
+            }.get()
 
-        // Wait for connection to be established and get server connection channel
-        let _ = try await serverConnectionPromise.futureResult.get()
+            let errorCatcher = ErrorCatchingHandler(eventLoop: clientConnectionChannel.eventLoop)
 
-        // Wait for the server connection to become active before creating streams
-        try await serverConnectionActivePromise.futureResult.get()
+            let requestStreamChannel = streamCreator.createBidirectionalStream { streamInitializer in
+                failures.expect(
+                    streamInitializer.streamID.rawValue == 0,
+                    "Expected streamID 0, got \(streamInitializer.streamID.rawValue)"
+                )
+                return streamInitializer.channel.pipeline.addHandler(errorCatcher).map { streamInitializer.channel }
+            }
+            try await requestStreamChannel.flatMap { $0.writeAndFlush(ByteBuffer(string: "Hello")) }.get()
 
-        // Get the stream creator from the server connection (on the correct event loop)
-        let serverStreamCreator = try await streamCreatorPromise.futureResult.get()
+            // Request stream will close itself with an error
+            try await requestStreamChannel.flatMap { $0.closeFuture }.get()
 
-        // Server creates unidirectional stream, client receives and sends STOP_SENDING
-        let (streamChannel, errorCatcher) = try await serverStreamCreator.createUnidirectionalStream { streamParams in
-            // Create error catcher on the same event loop as the stream
-            let errorCatcher = ErrorCatchingHandler(eventLoop: streamParams.channel.eventLoop)
-            return streamParams.channel.pipeline.addHandler(errorCatcher).map { (streamParams.channel, errorCatcher) }
-        }.get()
+            // inspect the thrown errors. It's loop-bound so we need to jump onto the right loop first
+            let thrownErrors = try await clientConnectionChannel.eventLoop.submit { errorCatcher.thrownErrors.value }
+                .get()
+            #expect(thrownErrors.count == 1)
+            #expect((thrownErrors.first as? NIOQUICHelpers.QUICStopSendingError)?.code.rawValue == 10)
 
-        // Write data to trigger client's STOP_SENDING
-        try await streamChannel.writeAndFlush(ByteBuffer(string: "Hello from server")).get()
-
-        // Wait for stream to close with error
-        try await streamChannel.closeFuture.get()
-
-        // Verify STOP_SENDING error was received
-        let serverErrors = try await streamChannel.eventLoop.submit { errorCatcher.thrownErrors.value }.get()
-        XCTAssertEqual(serverErrors.count, 1)
-        XCTAssertEqual((serverErrors.first as? NIOQUICHelpers.QUICStopSendingError)?.code.rawValue, 10)
-
-        try await serverChannel.close()
-        try await clientConnectionChannel.close()
+            try await serverChannel.close()
+            try await clientConnectionChannel.close()
+        }
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
     }
 
-    func testCollectConnectionIDs() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
+    @available(anyAppleOS 27, *)
+    @Test func testClientInitiatedUnidirectionalStreamStopSending() async throws {
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let host = "127.0.0.1"
+            let loggers = getChannelLoggers()
 
-        let host = "127.0.0.1"
-
-        let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
-
-        // Sidechannel to transfer a connection ID between client and server.
-        let connectionIDSideChannel = ConnectionIDSideChannel()
-
-        // Holds the announced connection ID and tracks its retirement, shared between the
-        // connection-channel event forwarder and the stream handler.
-        let driver = ConnectionIDCycleDriver()
-
-        // We'll use this promise to assert that the server-side request stream channel is properly closed
-        let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
-
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.closeFuture.whenSuccess {
-                        allServerRequestStreamsClosedPromise.succeed()
+            // Server handler that sends STOP_SENDING on any inbound stream
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
+                    connectionChannel.eventLoop.makeSucceededVoidFuture()
+                },
+                inboundStreamInitializer: { streamChannel in
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        streamChannel.triggerUserOutboundEvent(
+                            NIOQUICHelpers.QUICStopSendingEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(10)!),
+                            promise: nil
+                        )
                     }
-                    try streamChannel.pipeline.syncOperations.addHandler(
-                        TestConnectionIDCycleServerHandler(connectionIDSideChannel: connectionIDSideChannel)
-                    )
+                },
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (clientConnectionChannel, clientStreamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
+            ).flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, _ in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
+                )
+            }.get()
+
+            // Client creates unidirectional stream, server receives and sends STOP_SENDING
+            let (streamChannel, errorCatcher) = try await clientStreamCreator.createUnidirectionalStream {
+                streamParams in
+                // Create error catcher on the same event loop as the stream
+                let errorCatcher = ErrorCatchingHandler(eventLoop: streamParams.channel.eventLoop)
+                return streamParams.channel.pipeline.addHandler(errorCatcher).map {
+                    (streamParams.channel, errorCatcher)
                 }
-            },
-            noMoreConnections: {
-                noMoreConnectionsPromise.succeed()
-            }
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
+            }.get()
 
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
+            // Write data to trigger server's STOP_SENDING
+            try await streamChannel.writeAndFlush(ByteBuffer(string: "Hello from client")).get()
 
-        let (_, streamCreator) = try await clientChannel.pipeline.handler(type: QUICHandler<QUICStreamChannels>.self)
+            // Wait for stream to close with error
+            try await streamChannel.closeFuture.get()
+
+            // Verify STOP_SENDING error was received
+            let clientErrors = try await streamChannel.eventLoop.submit { errorCatcher.thrownErrors.value }.get()
+            #expect(clientErrors.count == 1)
+            #expect((clientErrors.first as? NIOQUICHelpers.QUICStopSendingError)?.code.rawValue == 10)
+
+            try await serverChannel.close()
+            try await clientConnectionChannel.close()
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func testServerInitiatedUnidirectionalStreamStopSending() async throws {
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let host = "127.0.0.1"
+            let loggers = getChannelLoggers()
+
+            // Promise to receive the server connection channel
+            let serverConnectionPromise = eventLoopGroup.any().makePromise(of: (any Channel).self)
+            let serverConnectionActivePromise = eventLoopGroup.any().makePromise(of: Void.self)
+
+            let streamCreatorPromise = eventLoopGroup.any().makePromise(of: QUICStreamCreator.self)
+
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, streamCreator in
+                    connectionChannel.eventLoop.makeCompletedFuture {
+                        try connectionChannel.pipeline.syncOperations.addHandler(
+                            ConnectionActiveHandler(activePromise: serverConnectionActivePromise)
+                        )
+                        streamCreatorPromise.succeed(streamCreator)
+                        serverConnectionPromise.succeed(connectionChannel)
+                    }
+                },
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            // Client handler that sends STOP_SENDING on any inbound stream
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (clientConnectionChannel, _) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
+            ).flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, streamCreator in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeCompletedFuture {
+                            streamChannel.triggerUserOutboundEvent(
+                                NIOQUICHelpers.QUICStopSendingEvent(
+                                    code: NIOQUICHelpers.QUICApplicationErrorCode(10)!
+                                ),
+                                promise: nil
+                            )
+                        }
+                    }
+                )
+            }.get()
+
+            // Wait for connection to be established and get server connection channel
+            let _ = try await serverConnectionPromise.futureResult.get()
+
+            // Wait for the server connection to become active before creating streams
+            try await serverConnectionActivePromise.futureResult.get()
+
+            // Get the stream creator from the server connection (on the correct event loop)
+            let serverStreamCreator = try await streamCreatorPromise.futureResult.get()
+
+            // Server creates unidirectional stream, client receives and sends STOP_SENDING
+            let (streamChannel, errorCatcher) = try await serverStreamCreator.createUnidirectionalStream {
+                streamParams in
+                // Create error catcher on the same event loop as the stream
+                let errorCatcher = ErrorCatchingHandler(eventLoop: streamParams.channel.eventLoop)
+                return streamParams.channel.pipeline.addHandler(errorCatcher).map {
+                    (streamParams.channel, errorCatcher)
+                }
+            }.get()
+
+            // Write data to trigger client's STOP_SENDING
+            try await streamChannel.writeAndFlush(ByteBuffer(string: "Hello from server")).get()
+
+            // Wait for stream to close with error
+            try await streamChannel.closeFuture.get()
+
+            // Verify STOP_SENDING error was received
+            let serverErrors = try await streamChannel.eventLoop.submit { errorCatcher.thrownErrors.value }.get()
+            #expect(serverErrors.count == 1)
+            #expect((serverErrors.first as? NIOQUICHelpers.QUICStopSendingError)?.code.rawValue == 10)
+
+            try await serverChannel.close()
+            try await clientConnectionChannel.close()
+        }
+    }
+
+    @available(anyAppleOS 27, *)
+    @Test func testCollectConnectionIDs() async throws {
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+
+            let host = "127.0.0.1"
+
+            let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
+
+            // Sidechannel to transfer a connection ID between client and server.
+            let connectionIDSideChannel = ConnectionIDSideChannel()
+
+            // Holds the announced connection ID and tracks its retirement, shared between the
+            // connection-channel event forwarder and the stream handler.
+            let driver = ConnectionIDCycleDriver()
+
+            // We'll use this promise to assert that the server-side request stream channel is properly closed
+            let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
+
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
+                    connectionChannel.eventLoop.makeSucceededVoidFuture()
+                },
+                inboundStreamInitializer: { streamChannel in
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        streamChannel.closeFuture.whenSuccess {
+                            allServerRequestStreamsClosedPromise.succeed()
+                        }
+                        try streamChannel.pipeline.syncOperations.addHandler(
+                            TestConnectionIDCycleServerHandler(
+                                connectionIDSideChannel: connectionIDSideChannel,
+                                failures: failures
+                            )
+                        )
+                    }
+                },
+                noMoreConnections: {
+                    noMoreConnectionsPromise.succeed()
+                }
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (_, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
+            )
             .flatMap {
                 quicHandler in
                 quicHandler.createOutboundConnection(
@@ -1858,72 +2043,80 @@ final class SyncIntegrationTests: XCTestCase {
                 )
             }.get()
 
-        let streamChannelFuture = streamCreator.createBidirectionalStream { streamInitializer in
-            XCTAssertEqual(streamInitializer.streamID.type, .clientInitiatedBidirectional)
-            XCTAssertEqual(streamInitializer.streamID.rawValue, 0)
-            return streamInitializer.channel.eventLoop.makeCompletedFuture {
-                try streamInitializer.channel.pipeline.syncOperations.addHandlers([
-                    TestConnectionIDCycleClientHandler(driver: driver)
-                ])
-                return streamInitializer.channel
+            let streamChannelFuture = streamCreator.createBidirectionalStream { streamInitializer in
+                failures.expect(
+                    streamInitializer.streamID.type == .clientInitiatedBidirectional,
+                    "Expected clientInitiatedBidirectional"
+                )
+                failures.expect(
+                    streamInitializer.streamID.rawValue == 0,
+                    "Expected streamID 0, got \(streamInitializer.streamID.rawValue)"
+                )
+                return streamInitializer.channel.eventLoop.makeCompletedFuture {
+                    try streamInitializer.channel.pipeline.syncOperations.addHandlers([
+                        TestConnectionIDCycleClientHandler(driver: driver, failures: failures)
+                    ])
+                    return streamInitializer.channel
+                }
             }
+
+            // Each request channel should self-close after getting a response. Let's wait for them to close.
+            try await streamChannelFuture.flatMap { $0.closeFuture }.get()
+
+            // The server sides request stream should also self-close after writing the response
+            try await allServerRequestStreamsClosedPromise.futureResult.get()
+
+            // Now lets close the server.
+            try await serverChannel.close()
+
+            // The noMoreConnections callback should be called now.
+            try await noMoreConnectionsPromise.futureResult.get()
         }
-
-        // Each request channel should self-close after getting a response. Let's wait for them to close.
-        try await streamChannelFuture.flatMap { $0.closeFuture }.get()
-
-        // The server sides request stream should also self-close after writing the response
-        try await allServerRequestStreamsClosedPromise.futureResult.get()
-
-        // Now lets close the server.
-        try await serverChannel.close()
-
-        // The noMoreConnections callback should be called now.
-        try await noMoreConnectionsPromise.futureResult.get()
-
-        // Note: The channels used in the test `TestConnectionIDCycleClientHandler`and `TestConnectionIDCycleServerHandler`
-        // perform checks that they receive the expected events. The test will not finish if the expected events do not
-        // arrive. Hence, there is no additional check here.
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
     }
 
     #if DEBUG  // Test only runs in Debug builds
-    func testProtocolViolationOnReissuedConnectionID() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let host = "127.0.0.1"
+    @available(anyAppleOS 27, *)
+    @Test func testProtocolViolationOnReissuedConnectionID() async throws {
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let host = "127.0.0.1"
 
-        let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
-        let clientConnectionClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
+            let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
+            let clientConnectionClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
 
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    try streamChannel.pipeline.syncOperations.addHandler(
-                        TestProtocolViolationServerHandler()
-                    )
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
+                    connectionChannel.eventLoop.makeSucceededVoidFuture()
+                },
+                inboundStreamInitializer: { streamChannel in
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        try streamChannel.pipeline.syncOperations.addHandler(
+                            TestProtocolViolationServerHandler()
+                        )
+                    }
+                },
+                noMoreConnections: {
+                    noMoreConnectionsPromise.succeed()
                 }
-            },
-            noMoreConnections: {
-                noMoreConnectionsPromise.succeed()
-            }
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
 
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
 
-        let (_, streamCreator) = try await clientChannel.pipeline.handler(type: QUICHandler<QUICStreamChannels>.self)
+            let (_, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
+            )
             .flatMap {
                 quicHandler in
                 quicHandler.createOutboundConnection(
@@ -1941,189 +2134,193 @@ final class SyncIntegrationTests: XCTestCase {
                 )
             }.get()
 
-        let streamChannelFuture = streamCreator.createBidirectionalStream { streamInitializer in
-            streamInitializer.channel.eventLoop.makeCompletedFuture {
-                try streamInitializer.channel.pipeline.syncOperations.addHandlers([
-                    TestProtocolViolationClientHandler()
-                ])
-                return streamInitializer.channel
+            let streamChannelFuture = streamCreator.createBidirectionalStream { streamInitializer in
+                streamInitializer.channel.eventLoop.makeCompletedFuture {
+                    try streamInitializer.channel.pipeline.syncOperations.addHandlers([
+                        TestProtocolViolationClientHandler(failures: failures)
+                    ])
+                    return streamInitializer.channel
+                }
             }
+
+            try await streamChannelFuture.flatMap { $0.closeFuture }.get()
+
+            try await clientConnectionClosedPromise.futureResult.get()
+
+            try await serverChannel.close()
+            try await noMoreConnectionsPromise.futureResult.get()
         }
-
-        try await streamChannelFuture.flatMap { $0.closeFuture }.get()
-
-        try await clientConnectionClosedPromise.futureResult.get()
-
-        try await serverChannel.close()
-        try await noMoreConnectionsPromise.futureResult.get()
-
-        // Note: The only way this test completes is through the protocol violation error.
-        // The channel handlers would otherwise continuously exchange requests and responses.
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
     }
     #endif
 
     /// Tests that a server whose connection initializer completes asynchronously still handles
     /// the connection's first packet promptly.
-    func testAsyncConnectionInitializerDoesNotStallHandshake() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let host = "127.0.0.1"
+    @available(anyAppleOS 27, *)
+    @Test func testAsyncConnectionInitializerDoesNotStallHandshake() async throws {
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let host = "127.0.0.1"
 
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                // Complete on a later tick: the client's INITIAL is handed to the connection
-                // after the UDP channel's read loop has already ended.
-                connectionChannel.eventLoop.scheduleTask(in: .milliseconds(10)) {}.futureResult
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        // The promise completes when the handshake does, which needs the server to have consumed
-        // the INITIAL.
-        let start = NIODeadline.now()
-        let (clientConnectionChannel, _) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap { quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, _ in
-                    connectionChannel.eventLoop.makeSucceededVoidFuture()
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
+                    // Complete on a later tick: the client's INITIAL is handed to the connection
+                    // after the UDP channel's read loop has already ended.
+                    connectionChannel.eventLoop.scheduleTask(in: .milliseconds(10)) {}.futureResult
                 },
-                inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            // The promise completes when the handshake does, which needs the server to have consumed
+            // the INITIAL.
+            let start = NIODeadline.now()
+            let (clientConnectionChannel, _) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
             )
-        }.get()
-        let elapsed = NIODeadline.now() - start
+            .flatMap { quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, _ in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
+                )
+            }.get()
+            let elapsed = NIODeadline.now() - start
 
-        // If the queued INITIAL isn't consumed until the next read loop then nothing happens
-        // until the client's PTO fires (~1s) and it retransmits.
-        XCTAssertLessThan(elapsed, .milliseconds(500))
+            // If the queued INITIAL isn't consumed until the next read loop then nothing happens
+            // until the client's PTO fires (~1s) and it retransmits.
+            #expect(elapsed < .milliseconds(500))
 
-        try await clientConnectionChannel.close()
-        try await serverChannel.close()
+            try await clientConnectionChannel.close()
+            try await serverChannel.close()
+        }
     }
 
     /// The connection channel's `channelInactive` runs once the connection is torn down, so a stream
     /// opened from it fails rather than attaching to a QUIC instance that may be released.
-    func testStreamOpenedFromChannelInactiveFails() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let host = "127.0.0.1"
+    @available(anyAppleOS 27, *)
+    @Test func testStreamOpenedFromChannelInactiveFails() async throws {
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let host = "127.0.0.1"
 
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let streamOpened = clientChannel.eventLoop.makePromise(of: (any Channel).self)
-        let (clientConnectionChannel, _) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap { quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, streamCreator in
-                    connectionChannel.eventLoop.makeCompletedFuture {
-                        try connectionChannel.pipeline.syncOperations.addHandler(
-                            StreamOpeningInactiveHandler(streamCreator: streamCreator, streamOpened: streamOpened)
-                        )
-                    }
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
+                    connectionChannel.eventLoop.makeSucceededVoidFuture()
                 },
-                inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let streamOpened = clientChannel.eventLoop.makePromise(of: (any Channel).self)
+            let (clientConnectionChannel, _) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
             )
-        }.get()
+            .flatMap { quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, streamCreator in
+                        connectionChannel.eventLoop.makeCompletedFuture {
+                            try connectionChannel.pipeline.syncOperations.addHandler(
+                                StreamOpeningInactiveHandler(streamCreator: streamCreator, streamOpened: streamOpened)
+                            )
+                        }
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
+                )
+            }.get()
 
-        try await clientConnectionChannel.close()
+            try await clientConnectionChannel.close()
 
-        do {
-            _ = try await streamOpened.futureResult.get()
-            XCTFail("A stream opened from channelInactive opened")
-        } catch {
-            XCTAssertEqual(error as? ChannelError, .ioOnClosedChannel)
+            await #expect(throws: ChannelError.ioOnClosedChannel) {
+                _ = try await streamOpened.futureResult.get()
+            }
+
+            try await serverChannel.close()
         }
-
-        try await serverChannel.close()
     }
 
     /// Tests the `scidPendingDeletion` buffering mechanism: when the peer retires the last
     /// active SCID, the retirement is deferred until a new SCID is associated.
     #if DEBUG  // Test only runs in Debug builds
-    func testBufferedConnectionIDDeletion() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let host = "127.0.0.1"
+    @available(anyAppleOS 27, *)
+    @Test func testBufferedConnectionIDDeletion() async throws {
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let host = "127.0.0.1"
 
-        let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
-        let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
+            let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
+            let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
 
-        // Holds the phase state machine and connection IDs, shared between the connection-channel
-        // event forwarder and the stream handler.
-        let driver = BufferedDeletionDriver()
+            // Holds the phase state machine and connection IDs, shared between the connection-channel
+            // event forwarder and the stream handler.
+            let driver = BufferedDeletionDriver()
 
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    streamChannel.closeFuture.whenSuccess {
-                        allServerRequestStreamsClosedPromise.succeed()
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
+                    connectionChannel.eventLoop.makeSucceededVoidFuture()
+                },
+                inboundStreamInitializer: { streamChannel in
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        streamChannel.closeFuture.whenSuccess {
+                            allServerRequestStreamsClosedPromise.succeed()
+                        }
+                        try streamChannel.pipeline.syncOperations.addHandler(
+                            TestBufferedDeletionServerHandler(failures: failures)
+                        )
                     }
-                    try streamChannel.pipeline.syncOperations.addHandler(
-                        TestBufferedDeletionServerHandler()
-                    )
+                },
+                noMoreConnections: {
+                    noMoreConnectionsPromise.succeed()
                 }
-            },
-            noMoreConnections: {
-                noMoreConnectionsPromise.succeed()
-            }
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
 
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
 
-        let (_, streamCreator) = try await clientChannel.pipeline.handler(type: QUICHandler<QUICStreamChannels>.self)
+            let (_, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
+            )
             .flatMap {
                 quicHandler in
                 quicHandler.createOutboundConnection(
@@ -2157,7 +2354,7 @@ final class SyncIntegrationTests: XCTestCase {
                                                     promise: nil
                                                 )
                                             case .unexpectedState:
-                                                XCTFail("Unexpected event: A associated with connection")
+                                                failures.record("Unexpected event: A associated with connection")
                                                 context.close(mode: .all, promise: nil)
                                             }
                                         } else if scid == driver.scidB {
@@ -2165,7 +2362,7 @@ final class SyncIntegrationTests: XCTestCase {
                                             case .noAction:
                                                 ()
                                             case .unexpectedState:
-                                                XCTFail("Unexpected event: B associated with connection")
+                                                failures.record("Unexpected event: B associated with connection")
                                                 context.close(mode: .all, promise: nil)
                                             }
                                         }
@@ -2178,7 +2375,9 @@ final class SyncIntegrationTests: XCTestCase {
                                             case .noAction:
                                                 ()
                                             case .unexpectedState:
-                                                XCTFail("B must be associated before A's deferred retirement arrives")
+                                                failures.record(
+                                                    "B must be associated before A's deferred retirement arrives"
+                                                )
                                                 context.close(mode: .all, promise: nil)
                                             }
                                         }
@@ -2193,24 +2392,29 @@ final class SyncIntegrationTests: XCTestCase {
                 )
             }.get()
 
-        let streamChannelFuture = streamCreator.createBidirectionalStream { streamInitializer in
-            XCTAssertEqual(streamInitializer.streamID.type, .clientInitiatedBidirectional)
-            XCTAssertEqual(streamInitializer.streamID.rawValue, 0)
-            return streamInitializer.channel.eventLoop.makeCompletedFuture {
-                try streamInitializer.channel.pipeline.syncOperations.addHandlers([
-                    TestBufferedDeletionClientHandler(driver: driver)
-                ])
-                return streamInitializer.channel
+            let streamChannelFuture = streamCreator.createBidirectionalStream { streamInitializer in
+                failures.expect(
+                    streamInitializer.streamID.type == .clientInitiatedBidirectional,
+                    "Expected clientInitiatedBidirectional"
+                )
+                failures.expect(
+                    streamInitializer.streamID.rawValue == 0,
+                    "Expected streamID 0, got \(streamInitializer.streamID.rawValue)"
+                )
+                return streamInitializer.channel.eventLoop.makeCompletedFuture {
+                    try streamInitializer.channel.pipeline.syncOperations.addHandlers([
+                        TestBufferedDeletionClientHandler(driver: driver, failures: failures)
+                    ])
+                    return streamInitializer.channel
+                }
             }
+
+            try await streamChannelFuture.flatMap { $0.closeFuture }.get()
+            try await allServerRequestStreamsClosedPromise.futureResult.get()
+            try await serverChannel.close()
+            try await noMoreConnectionsPromise.futureResult.get()
         }
-
-        try await streamChannelFuture.flatMap { $0.closeFuture }.get()
-        try await allServerRequestStreamsClosedPromise.futureResult.get()
-        try await serverChannel.close()
-        try await noMoreConnectionsPromise.futureResult.get()
-
-        // The test relies on the client handler's internal assertions.
-        // Check `TestBufferedDeletionClientHandler` for details.
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
     }
     #endif
 
@@ -2220,72 +2424,74 @@ final class SyncIntegrationTests: XCTestCase {
     /// event) only half-closes the stream, closing the input side. The output side should
     /// remain open for writes. No opt-in is required — `halfCloseOnStopSending` only
     /// controls the behavior for *received* STOP_SENDING frames, not application-initiated ones.
-    func testStopSendingOnlyHalfClosesInput() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let host = "127.0.0.1"
+    @available(anyAppleOS 27, *)
+    @Test func testStopSendingOnlyHalfClosesInput() async throws {
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let host = "127.0.0.1"
 
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, _ in
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
                     connectionChannel.eventLoop.makeSucceededVoidFuture()
                 },
-                inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
             )
-        }.get()
+            .flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, _ in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
+                )
+            }.get()
 
-        // Create a stream and send stopSending, then verify the channel is still open for writes
-        let requestStreamChannel = try await streamCreator.createBidirectionalStream { streamInitializer in
-            streamInitializer.channel.eventLoop.makeSucceededFuture(streamInitializer.channel)
-        }.get()
+            // Create a stream and send stopSending, then verify the channel is still open for writes
+            let requestStreamChannel = try await streamCreator.createBidirectionalStream { streamInitializer in
+                streamInitializer.channel.eventLoop.makeSucceededFuture(streamInitializer.channel)
+            }.get()
 
-        // Send stopSending — this should only close the input side
-        let stopPromise = requestStreamChannel.eventLoop.makePromise(of: Void.self)
-        requestStreamChannel.triggerUserOutboundEvent(
-            NIOQUICHelpers.QUICStopSendingEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(42)!),
-            promise: stopPromise
-        )
-        try await stopPromise.futureResult.get()
+            // Send stopSending — this should only close the input side
+            let stopPromise = requestStreamChannel.eventLoop.makePromise(of: Void.self)
+            requestStreamChannel.triggerUserOutboundEvent(
+                NIOQUICHelpers.QUICStopSendingEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(42)!),
+                promise: stopPromise
+            )
+            try await stopPromise.futureResult.get()
 
-        // The channel should still be open (output side is still active)
-        let isActive = try await requestStreamChannel.eventLoop.submit {
-            requestStreamChannel.isActive
-        }.get()
-        XCTAssertTrue(isActive, "Channel should still be active after stopSending (only input half-closed)")
+            // The channel should still be open (output side is still active)
+            let isActive = try await requestStreamChannel.eventLoop.submit {
+                requestStreamChannel.isActive
+            }.get()
+            #expect(isActive, "Channel should still be active after stopSending (only input half-closed)")
 
-        // We should still be able to write — the write succeeding proves the output side is open.
-        // TODO: Verify the server actually receives this data.
-        try await requestStreamChannel.writeAndFlush(ByteBuffer(string: "Hello after stopSending")).get()
+            // We should still be able to write — the write succeeding proves the output side is open.
+            // TODO: Verify the server actually receives this data.
+            try await requestStreamChannel.writeAndFlush(ByteBuffer(string: "Hello after stopSending")).get()
 
-        try await serverChannel.close()
-        try await clientConnectionChannel.close()
+            try await serverChannel.close()
+            try await clientConnectionChannel.close()
+        }
     }
 
     /// Tests that application-initiated `resetStream()` only half-closes the stream, closing the output side:
@@ -2293,92 +2499,96 @@ final class SyncIntegrationTests: XCTestCase {
     ///
     /// The reset follows the whole response. Reads after a reset aren't covered: if the server acknowledges
     /// the RESET_STREAM before the response ends, SwiftNetwork never closes the stream.
-    func testResetStreamOnlyHalfClosesOutput() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let host = "127.0.0.1"
+    @available(anyAppleOS 27, *)
+    @Test func testResetStreamOnlyHalfClosesOutput() async throws {
+        let failures = FailureRecorder()
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let host = "127.0.0.1"
 
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    // Server echoes back and closes output
-                    try streamChannel.pipeline.syncOperations.addHandler(TestServerHandler())
-                }
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, _ in
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
                     connectionChannel.eventLoop.makeSucceededVoidFuture()
                 },
                 inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        // Server echoes back and closes output
+                        try streamChannel.pipeline.syncOperations.addHandler(TestServerHandler(failures: failures))
+                    }
+                },
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
             )
-        }.get()
-
-        let responseBuffer = NIOLockedValueBox(ByteBuffer())
-        let gotResponsePromise = clientConnectionChannel.eventLoop.makePromise(of: Void.self)
-
-        let requestStreamChannel = try await streamCreator.createBidirectionalStream { streamInitializer in
-            let channel = streamInitializer.channel
-            return channel.pipeline.addHandler(
-                ReadCollectorHandler(
-                    responseBuffer: responseBuffer,
-                    gotResponsePromise: gotResponsePromise
+            .flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, _ in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
                 )
-            ).map { channel }
-        }.get()
+            }.get()
 
-        // Send the request, and wait for the whole response before resetting: a RESET_STREAM that
-        // reaches the server before it has responded leaves both streams open for good, as
-        // SwiftNetwork then never closes them.
-        try await requestStreamChannel.writeAndFlush(ByteBuffer(string: "GET /foo")).get()
-        try await gotResponsePromise.futureResult.get()
-        let response = responseBuffer.withLockedValue { $0 }
-        XCTAssertEqual(response, ByteBuffer(string: "<b>Success</b>"))
+            let responseBuffer = NIOLockedValueBox(ByteBuffer())
+            let gotResponsePromise = clientConnectionChannel.eventLoop.makePromise(of: Void.self)
 
-        // Now reset our output side — this should NOT close the channel. Check in the same event
-        // loop tick: once the server acknowledges the RESET_STREAM, both directions are done and
-        // the stream closes.
-        let isActive = try await requestStreamChannel.eventLoop.flatSubmit {
-            let resetPromise = requestStreamChannel.eventLoop.makePromise(of: Void.self)
-            requestStreamChannel.triggerUserOutboundEvent(
-                NIOQUICHelpers.QUICResetStreamEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(42)!),
-                promise: resetPromise
-            )
-            let isActive = requestStreamChannel.isActive
-            return resetPromise.futureResult.map { isActive }
-        }.get()
-        XCTAssertTrue(isActive, "Channel should still be active after resetStream (only output half-closed)")
+            let requestStreamChannel = try await streamCreator.createBidirectionalStream { streamInitializer in
+                let channel = streamInitializer.channel
+                return channel.pipeline.addHandler(
+                    ReadCollectorHandler(
+                        responseBuffer: responseBuffer,
+                        gotResponsePromise: gotResponsePromise
+                    )
+                ).map { channel }
+            }.get()
 
-        try await requestStreamChannel.closeFuture.get()
+            // Send the request, and wait for the whole response before resetting: a RESET_STREAM that
+            // reaches the server before it has responded leaves both streams open for good, as
+            // SwiftNetwork then never closes them.
+            try await requestStreamChannel.writeAndFlush(ByteBuffer(string: "GET /foo")).get()
+            try await gotResponsePromise.futureResult.get()
+            let response = responseBuffer.withLockedValue { $0 }
+            #expect(response == ByteBuffer(string: "<b>Success</b>"))
 
-        try await serverChannel.close()
-        try await clientConnectionChannel.close()
+            // Now reset our output side — this should NOT close the channel. Check in the same event
+            // loop tick: once the server acknowledges the RESET_STREAM, both directions are done and
+            // the stream closes.
+            let isActive = try await requestStreamChannel.eventLoop.flatSubmit {
+                let resetPromise = requestStreamChannel.eventLoop.makePromise(of: Void.self)
+                requestStreamChannel.triggerUserOutboundEvent(
+                    NIOQUICHelpers.QUICResetStreamEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(42)!),
+                    promise: resetPromise
+                )
+                let isActive = requestStreamChannel.isActive
+                return resetPromise.futureResult.map { isActive }
+            }.get()
+            #expect(isActive, "Channel should still be active after resetStream (only output half-closed)")
+
+            try await requestStreamChannel.closeFuture.get()
+
+            try await serverChannel.close()
+            try await clientConnectionChannel.close()
+        }
+        #expect(failures.failures.isEmpty, "Handler failures: \(failures.failures)")
     }
 
     /// Tests that a received STOP_SENDING with `halfCloseOnStopSending` opted in
@@ -2388,92 +2598,94 @@ final class SyncIntegrationTests: XCTestCase {
     /// Note: ideally we'd also verify data reception on the read side, but SwiftNetwork
     /// currently zombifies the stream when `stopSending` closes the read side, preventing
     /// further outbound frames even though the write side is still open.
-    func testReceivedStopSendingWithOptInHalfClosesOutput() async throws {
-        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
-        let loggers = getChannelLoggers()
-        let host = "127.0.0.1"
+    @available(anyAppleOS 27, *)
+    @Test func testReceivedStopSendingWithOptInHalfClosesOutput() async throws {
+        try await self.withEventLoopGroup { eventLoopGroup in
+            let loggers = getChannelLoggers()
+            let host = "127.0.0.1"
 
-        let serverChannel = try await createServerChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.serverLogger,
-            inboundConnectionInitializer: { connectionChannel, _ in
-                connectionChannel.eventLoop.makeSucceededVoidFuture()
-            },
-            inboundStreamInitializer: { streamChannel in
-                streamChannel.eventLoop.makeCompletedFuture {
-                    // Server immediately sends STOP_SENDING on every inbound stream
-                    streamChannel.triggerUserOutboundEvent(
-                        NIOQUICHelpers.QUICStopSendingEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(10)!),
-                        promise: nil
-                    )
-                }
-            },
-            noMoreConnections: {}
-        ).get()
-        let serverPort = serverChannel.localAddress!.port!
-
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger
-        ).get()
-
-        let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
-            type: QUICHandler<QUICStreamChannels>.self
-        )
-        .flatMap {
-            quicHandler in
-            quicHandler.createOutboundConnection(
-                serverName: "\(host):\(serverPort)",
-                remoteAddress: try! .init(ipAddress: host, port: serverPort),
-                connectionInitializer: { connectionChannel, streamCreator in
+            let serverChannel = try await createServerChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.serverLogger,
+                inboundConnectionInitializer: { connectionChannel, _ in
                     connectionChannel.eventLoop.makeSucceededVoidFuture()
                 },
                 inboundStreamInitializer: { streamChannel in
-                    streamChannel.eventLoop.makeSucceededVoidFuture()
-                }
+                    streamChannel.eventLoop.makeCompletedFuture {
+                        // Server immediately sends STOP_SENDING on every inbound stream
+                        streamChannel.triggerUserOutboundEvent(
+                            NIOQUICHelpers.QUICStopSendingEvent(code: NIOQUICHelpers.QUICApplicationErrorCode(10)!),
+                            promise: nil
+                        )
+                    }
+                },
+                noMoreConnections: {}
+            ).get()
+            let serverPort = serverChannel.localAddress!.port!
+
+            let clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger
+            ).get()
+
+            let (clientConnectionChannel, streamCreator) = try await clientChannel.pipeline.handler(
+                type: QUICHandler<QUICStreamChannels>.self
             )
-        }.get()
-
-        let stopSendingEventReceived = clientConnectionChannel.eventLoop.makePromise(of: Void.self)
-        let errorCatcher = ErrorCatchingHandler(eventLoop: clientConnectionChannel.eventLoop)
-
-        let requestStreamChannel = try await streamCreator.createBidirectionalStream { streamInitializer in
-            let channel = streamInitializer.channel
-            // Opt in to half-closure semantics
-            return channel.setOption(.halfCloseOnStopSending, value: true).flatMap {
-                channel.pipeline.addHandler(errorCatcher)
-            }.flatMap {
-                channel.pipeline.addHandler(
-                    StopSendingEventHandler(eventReceivedPromise: stopSendingEventReceived)
+            .flatMap {
+                quicHandler in
+                quicHandler.createOutboundConnection(
+                    serverName: "\(host):\(serverPort)",
+                    remoteAddress: try! .init(ipAddress: host, port: serverPort),
+                    connectionInitializer: { connectionChannel, streamCreator in
+                        connectionChannel.eventLoop.makeSucceededVoidFuture()
+                    },
+                    inboundStreamInitializer: { streamChannel in
+                        streamChannel.eventLoop.makeSucceededVoidFuture()
+                    }
                 )
-            }.map { channel }
-        }.get()
+            }.get()
 
-        // Write some data to trigger the server's STOP_SENDING
-        try await requestStreamChannel.writeAndFlush(ByteBuffer(string: "Hello")).get()
+            let stopSendingEventReceived = clientConnectionChannel.eventLoop.makePromise(of: Void.self)
+            let errorCatcher = ErrorCatchingHandler(eventLoop: clientConnectionChannel.eventLoop)
 
-        // Wait for the QUICStopSendingEvent to arrive as a user inbound event (not an error)
-        try await stopSendingEventReceived.futureResult.get()
+            let requestStreamChannel = try await streamCreator.createBidirectionalStream { streamInitializer in
+                let channel = streamInitializer.channel
+                // Opt in to half-closure semantics
+                return channel.setOption(.halfCloseOnStopSending, value: true).flatMap {
+                    channel.pipeline.addHandler(errorCatcher)
+                }.flatMap {
+                    channel.pipeline.addHandler(
+                        StopSendingEventHandler(eventReceivedPromise: stopSendingEventReceived)
+                    )
+                }.map { channel }
+            }.get()
 
-        // The channel should still be active (reads still open)
-        let isActive = try await requestStreamChannel.eventLoop.submit {
-            requestStreamChannel.isActive
-        }.get()
-        XCTAssertTrue(isActive, "Channel should still be active after receiving STOP_SENDING with opt-in")
+            // Write some data to trigger the server's STOP_SENDING
+            try await requestStreamChannel.writeAndFlush(ByteBuffer(string: "Hello")).get()
 
-        // No errors should have been fired (the event should come as a user inbound event, not an error)
-        let errors = try await clientConnectionChannel.eventLoop.submit {
-            errorCatcher.thrownErrors.value
-        }.get()
-        XCTAssertEqual(errors.count, 0, "No errors should be fired when understandsStopSending is true")
+            // Wait for the QUICStopSendingEvent to arrive as a user inbound event (not an error)
+            try await stopSendingEventReceived.futureResult.get()
 
-        // TODO: Verify the server can write data that the client receives.
-        try await serverChannel.close()
-        try await clientConnectionChannel.close()
+            // The channel should still be active (reads still open)
+            let isActive = try await requestStreamChannel.eventLoop.submit {
+                requestStreamChannel.isActive
+            }.get()
+            #expect(isActive, "Channel should still be active after receiving STOP_SENDING with opt-in")
+
+            // No errors should have been fired (the event should come as a user inbound event, not an error)
+            let errors = try await clientConnectionChannel.eventLoop.submit {
+                errorCatcher.thrownErrors.value
+            }.get()
+            #expect(errors.isEmpty, "No errors should be fired when understandsStopSending is true")
+
+            // TODO: Verify the server can write data that the client receives.
+            try await serverChannel.close()
+            try await clientConnectionChannel.close()
+        }
     }
 
     /// Reproducer: SwiftNetwork zombifies a stream's write side when the read side is closed

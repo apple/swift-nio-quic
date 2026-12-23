@@ -58,7 +58,9 @@ struct StreamTableTests {
     @available(anyAppleOS 27, *)
     @Test
     func testManyHTTP09RequestStreams() async throws {
-        let streamCount = 2000
+        // 256 streams with default initialMaxStreamsBidi = 8 exercises repeated MAX_STREAMS refills
+        // and allocates across all PagedBuffer doubling pages plus multiple 64-slot pages.
+        let streamCount = 256
         let request = ByteBuffer(string: "GET /quic")
         let recording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
@@ -69,9 +71,11 @@ struct StreamTableTests {
         ) { pair in
             // The consumer writes when the stream gets its opened notification (many of the open
             // streams will be pending until they get stream credit.)
-            for _ in 0..<streamCount {
-                _ = try await pair.openClientStream(state: ByteBuffer())
-            }
+            _ = try await pair.clientConnection.withStreams { streams in
+                for _ in 0..<streamCount {
+                    _ = try streams.open(.clientInitiatedBidirectional, state: ByteBuffer())
+                }
+            }.get()
 
             let visits = await recording.visits(untilClosedStreams: streamCount)
 
@@ -128,9 +132,16 @@ struct StreamTableTests {
             client: RecordConsumer(recording: recording),
             server: StreamingConsumer(chunkSize: chunkSize, chunkCount: chunkCount, failures: failures)
         ) { pair in
-            for _ in 0..<requestCount {
-                _ = try await pair.openClientStream(writing: ByteBuffer(string: "GET /quic"), fin: true)
-            }
+            let request = ByteBuffer(string: "GET /quic")
+            _ = try await pair.clientConnection.withStreams { streams in
+                for _ in 0..<requestCount {
+                    let handle = try streams.open(.clientInitiatedBidirectional, state: ByteBuffer())
+                    try streams.withStream(handle: handle) { stream, _ in
+                        stream.write(request)
+                        try stream.flush(fin: true)
+                    }
+                }
+            }.get()
 
             let visits = await recording.visits(untilClosedStreams: requestCount)
 
@@ -599,9 +610,15 @@ struct StreamTableTests {
             client: RecordConsumer(recording: recording),
             server: EchoConsumer(failures: failures)
         ) { pair in
-            for payload in payloads {
-                _ = try await pair.openClientStream(state: ByteBuffer(), writing: payload, fin: true)
-            }
+            _ = try await pair.clientConnection.withStreams { streams in
+                for payload in payloads {
+                    let handle = try streams.open(.clientInitiatedBidirectional, state: ByteBuffer())
+                    try streams.withStream(handle: handle) { stream, _ in
+                        stream.write(payload)
+                        try stream.flush(fin: true)
+                    }
+                }
+            }.get()
 
             let visits = await recording.visits(untilClosedStreams: streamCount)
 

@@ -303,6 +303,7 @@ struct ConnectionMigrationTests {
             throw error
         }
         try await peers.close()
+        #expect(peers.serverFailures.failures.isEmpty, "Server handler failures: \(peers.serverFailures.failures)")
     }
 
     /// A client connected to a server over loopback, after one successful request.
@@ -313,6 +314,7 @@ struct ConnectionMigrationTests {
         var serverAddress: SocketAddress
         var serverConnectionChannel: any Channel
         var latestServerStreamChannel: NIOLockedValueBox<(any Channel)?>
+        var serverFailures: FailureRecorder
         var clientChannel: any Channel
         var clientConnectionChannel: any Channel
         var streamCreator: NIOQUIC.QUICStreamCreator
@@ -335,6 +337,7 @@ struct ConnectionMigrationTests {
         ) async throws -> ConnectedPeers {
             let serverConnectionChannel = NIOLockedValueBox<(any Channel)?>(nil)
             let latestServerStreamChannel = NIOLockedValueBox<(any Channel)?>(nil)
+            let serverFailures = FailureRecorder()
 
             let serverChannel = try await createServerChannel(
                 eventLoopGroup: eventLoopGroup,
@@ -350,7 +353,9 @@ struct ConnectionMigrationTests {
                 inboundStreamInitializer: { streamChannel in
                     latestServerStreamChannel.withLockedValue { $0 = streamChannel }
                     return streamChannel.eventLoop.makeCompletedFuture {
-                        try streamChannel.pipeline.syncOperations.addHandler(TestServerHandler())
+                        try streamChannel.pipeline.syncOperations.addHandler(
+                            TestServerHandler(failures: serverFailures)
+                        )
                     }
                 },
                 noMoreConnections: {}
@@ -391,6 +396,7 @@ struct ConnectionMigrationTests {
                 serverAddress: serverAddress,
                 serverConnectionChannel: try #require(serverConnectionChannel.withLockedValue { $0 }),
                 latestServerStreamChannel: latestServerStreamChannel,
+                serverFailures: serverFailures,
                 clientChannel: clientChannel,
                 clientConnectionChannel: clientConnectionChannel,
                 streamCreator: streamCreator
