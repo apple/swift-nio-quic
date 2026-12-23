@@ -15,69 +15,32 @@
 import NIOCore
 import NIOEmbedded
 import Synchronization
-import XCTest
+import Testing
 
-// taken from swift-nio-http2
-extension XCTestCase {
-    /// Have two `NIOAsyncTestingChannel` objects send and receive data from each other until
-    /// they make no forward progress.
-    ///
-    /// ** This function is racy and can lead to deadlocks, prefer the one-way variant which is less error-prone**
-    func interactInMemory(
-        _ first: NIOAsyncTestingChannel,
-        _ second: NIOAsyncTestingChannel,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async throws {
-        var operated: Bool
+/// Have a `NIOAsyncTestingChannel` send data to another until it makes no forward progress.
+func deliverAllBytes(
+    from source: NIOAsyncTestingChannel,
+    to destination: NIOAsyncTestingChannel,
+    sourceLocation: SourceLocation = #_sourceLocation
+) async throws {
+    var operated: Bool
 
-        func readBytesFromChannel(
-            _ channel: NIOAsyncTestingChannel
-        ) async -> NIOCore.AddressedEnvelope<NIOCore.ByteBuffer>? {
-            try? await assertNoThrowWithValue(
-                await channel.readOutbound(as: NIOCore.AddressedEnvelope<NIOCore.ByteBuffer>.self)
-            )
-        }
-
-        repeat {
-            operated = false
-
-            if let data = await readBytesFromChannel(first) {
-                operated = true
-                try await assertNoThrow(try await second.writeInbound(data), file: file, line: line)
-            }
-            if let data = await readBytesFromChannel(second) {
-                operated = true
-                try await assertNoThrow(try await first.writeInbound(data), file: file, line: line)
-            }
-        } while operated
+    func readBytesFromChannel(
+        _ channel: NIOAsyncTestingChannel
+    ) async -> NIOCore.AddressedEnvelope<NIOCore.ByteBuffer>? {
+        try? await assertNoThrowWithValue(
+            await channel.readOutbound(as: NIOCore.AddressedEnvelope<NIOCore.ByteBuffer>.self),
+            sourceLocation: sourceLocation
+        )
     }
 
-    /// Have a `NIOAsyncTestingChannel` send data to another until it makes no forward progress.
-    static func deliverAllBytes(
-        from source: NIOAsyncTestingChannel,
-        to destination: NIOAsyncTestingChannel,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async throws {
-        var operated: Bool
-
-        func readBytesFromChannel(
-            _ channel: NIOAsyncTestingChannel
-        ) async -> NIOCore.AddressedEnvelope<NIOCore.ByteBuffer>? {
-            try? await assertNoThrowWithValue(
-                await channel.readOutbound(as: NIOCore.AddressedEnvelope<NIOCore.ByteBuffer>.self)
-            )
+    repeat {
+        operated = false
+        if let data = await readBytesFromChannel(source) {
+            operated = true
+            try await assertNoThrow(try await destination.writeInbound(data), sourceLocation: sourceLocation)
         }
-
-        repeat {
-            operated = false
-            if let data = await readBytesFromChannel(source) {
-                operated = true
-                try await assertNoThrow(try await destination.writeInbound(data), file: file, line: line)
-            }
-        } while operated
-    }
+    } while operated
 }
 
 // taken from swift-nio-http2
@@ -85,13 +48,15 @@ func assertNoThrow<T>(
     _ body: @autoclosure () async throws -> T,
     defaultValue: T? = nil,
     message: String? = nil,
-    file: StaticString = #filePath,
-    line: UInt = #line
+    sourceLocation: SourceLocation = #_sourceLocation
 ) async throws {
     do {
         try await _ = body()
     } catch {
-        XCTFail("\(message.map { $0 + ": " } ?? "")unexpected error \(error) thrown", file: (file), line: line)
+        Issue.record(
+            "\(message.map { $0 + ": " } ?? "")unexpected error \(error) thrown",
+            sourceLocation: sourceLocation
+        )
         throw error
     }
 }
@@ -101,13 +66,15 @@ func assertNoThrowWithValue<T>(
     _ body: @autoclosure () async throws -> T,
     defaultValue: T? = nil,
     message: String? = nil,
-    file: StaticString = #filePath,
-    line: UInt = #line
+    sourceLocation: SourceLocation = #_sourceLocation
 ) async throws -> T {
     do {
         return try await body()
     } catch {
-        XCTFail("\(message.map { $0 + ": " } ?? "")unexpected error \(error) thrown", file: (file), line: line)
+        Issue.record(
+            "\(message.map { $0 + ": " } ?? "")unexpected error \(error) thrown",
+            sourceLocation: sourceLocation
+        )
         if let defaultValue = defaultValue {
             return defaultValue
         } else {
