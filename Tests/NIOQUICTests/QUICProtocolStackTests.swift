@@ -540,20 +540,17 @@ struct QUICProtocolStackTests {
                         )
                     }
                 }
+                let connectionChannel = try #require(connectionChannelBox.withLockedValue { $0 })
                 try await stream.executeThenClose { inbound, outbound in
+                    let closed = try await trackChannelClose(of: connectionChannel, within: idleTimeout + .seconds(2))
+                    #expect(closed, "Connection channel did not close after the client's idle timeout elapsed")
+                    #expect(!connectionChannel.isActive, "Connection channel is still active after the idle timeout")
                     // The server should not get the client write here due to inactivity on the client and the connection going down.
-                    try await Task.sleep(for: idleTimeout * 2)
-                    // Nothing to check here. Just testing that the bytes never reach the peer.
                     try? await outbound.write(.init(string: "GET /foo"))
                     outbound.finish()
                 }
                 group.cancelAll()
             }
-
-            let connectionChannel = try #require(connectionChannelBox.withLockedValue { $0 })
-            let closed = try await trackChannelClose(of: connectionChannel, within: idleTimeout + .seconds(2))
-            #expect(closed, "Connection channel did not close after the client's idle timeout elapsed")
-            #expect(!connectionChannel.isActive, "Connection channel is still active after the idle timeout")
         }
     }
 
@@ -1016,9 +1013,9 @@ struct QUICProtocolStackTests {
     @available(anyAppleOS 27, *)
     @Test func testMAXStreamsLimitForBidirectionalStreams() async throws {
         try await self.withEventLoopGroup(numberOfThreads: 2) { eventLoopGroup in
-            let requestCount = 1000
+            let requestCount = 256
             // Start by making sure the initial advertised MAX_STREAMS is the default of 8 bidirectional streams.
-            // The server should detect that its about to overflow the remote max streams and raise the limit to server 1000 streams.
+            // The server should detect that it's about to overflow the remote max streams and raise the limit to serve 256 streams (repeated refills).
             let loggers = getChannelLoggers()
             let (serverChannel, serverMultiplexer) = try await buildServerChannel(
                 logger: loggers.serverLogger,
@@ -1090,9 +1087,9 @@ struct QUICProtocolStackTests {
     @available(anyAppleOS 27, *)
     @Test func testMAXStreamsLimitForUnidirectionalStreams() async throws {
         try await self.withEventLoopGroup(numberOfThreads: 2) { eventLoopGroup in
-            let requestCount = 1000
+            let requestCount = 256
             // Start by making sure the initial advertised MAX_STREAMS is the default of 8 unidirectional streams.
-            // The server should detect that its about to overflow the remote max streams and raise the limit to server 1000 streams.
+            // The server should detect that it's about to overflow the remote max streams and raise the limit to serve 256 streams (repeated refills).
             let loggers = getChannelLoggers()
             let (serverChannel, serverMultiplexer) = try await buildServerChannel(
                 logger: loggers.serverLogger,

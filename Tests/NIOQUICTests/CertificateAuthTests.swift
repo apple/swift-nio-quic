@@ -186,6 +186,9 @@ struct CertificateAuthTests {
 
                 group.cancelAll()
             }
+
+            try? await clientChannel.close()
+            try? await serverChannel.close()
         }
     }
 
@@ -194,7 +197,7 @@ struct CertificateAuthTests {
         try await self.withEventLoopGroup { eventLoopGroup in
             let certs = try TestCertificates()
             let certificateFilePaths = try certs.writeToTemp(fileTag: "testClientIdleTimeout")
-            let idleTimeout: Duration = .milliseconds(800)
+            let idleTimeout: Duration = .milliseconds(400)
 
             let (serverChannel, serverMultiplexer) = try await buildServerChannel(
                 name: certs.leafName,
@@ -248,9 +251,11 @@ struct CertificateAuthTests {
                         )
                     }
                 }
+                let connectionChannel = try #require(connectionChannelBox.withLockedValue { $0 })
                 try await stream.executeThenClose { inbound, outbound in
-                    // Idle for twice the timeout the client advertised, so the connection is gone.
-                    try await Task.sleep(for: idleTimeout * 2)
+                    let closed = try await trackChannelClose(of: connectionChannel, within: idleTimeout + .seconds(2))
+                    #expect(closed, "Connection channel did not close after the client's idle timeout elapsed")
+                    #expect(!connectionChannel.isActive, "Connection channel is still active after the idle timeout")
                     // Nothing to check here. Just testing that the bytes never reach the peer.
                     try? await outbound.write(.init(string: "GET /foo"))
                     outbound.finish()
@@ -258,10 +263,8 @@ struct CertificateAuthTests {
                 group.cancelAll()
             }
 
-            let connectionChannel = try #require(connectionChannelBox.withLockedValue { $0 })
-            let closed = try await trackChannelClose(of: connectionChannel, within: idleTimeout + .seconds(2))
-            #expect(closed, "Connection channel did not close after the client's idle timeout elapsed")
-            #expect(!connectionChannel.isActive, "Connection channel is still active after the idle timeout")
+            try? await clientChannel.close()
+            try? await serverChannel.close()
         }
     }
 
@@ -358,6 +361,8 @@ struct CertificateAuthTests {
                 #expect(responses.load(ordering: .sequentiallyConsistent) == connectionCount)
                 group.cancelAll()
             }
+
+            try? await serverChannel.close()
         }
     }
 
@@ -476,6 +481,8 @@ struct CertificateAuthTests {
                 )
                 group.cancelAll()
             }
+
+            try? await serverChannel.close()
         }
     }
 
@@ -519,6 +526,9 @@ struct CertificateAuthTests {
                 #expect(error.reason == "TLS error")
                 #expect(error.isApplication == false)
             }
+
+            try? await clientChannel.close()
+            try? await serverChannel.close()
         }
     }
 }
