@@ -27,8 +27,6 @@ import Glibc
 import Musl
 #endif
 
-// The platforms `QUICDontFragment` supports.
-#if canImport(Darwin) || os(Linux)
 @Suite
 struct DontFragmentTests {
     /// When the handler is added to the UDP channel.
@@ -166,4 +164,3 @@ struct DontFragmentTests {
         )
     }
 }
-#endif
