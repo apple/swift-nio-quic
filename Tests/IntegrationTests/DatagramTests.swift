@@ -586,40 +586,57 @@ struct DatagramTests {
         ).get()
         let serverPort = serverChannel.localAddress!.port!
 
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger,
-            initialPacketSize: 1350
-        ).get()
-
-        let (clientConnectionChannel, streamCreator) = try await connectOutbound(
-            clientChannel,
-            host: host,
-            port: serverPort
-        ) { connectionChannel, _ in
-            connectionChannel.eventLoop.makeCompletedFuture {
-                try connectionChannel.pipeline.syncOperations.addHandler(
-                    DatagramCapture(onDatagram: { buffer in
-                        clientReceived.withLockedValue { $0.append(buffer) }
-                        if buffer == marker {
-                            clientReceivedMarker.succeed()
-                        }
-                    })
-                )
-            }
+        let clientChannel: any Channel
+        do {
+            clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger,
+                initialPacketSize: 1350
+            ).get()
+        } catch {
+            serverReceivedSync.fail(error)
+            clientReceivedMarker.fail(error)
+            try? await serverChannel.close()
+            throw error
         }
 
-        try await performSyncHandshake(streamCreator, signal: syncSignal, serverReceived: serverReceivedSync)
+        do {
+            let (clientConnectionChannel, streamCreator) = try await connectOutbound(
+                clientChannel,
+                host: host,
+                port: serverPort
+            ) { connectionChannel, _ in
+                connectionChannel.eventLoop.makeCompletedFuture {
+                    try connectionChannel.pipeline.syncOperations.addHandler(
+                        DatagramCapture(onDatagram: { buffer in
+                            clientReceived.withLockedValue { $0.append(buffer) }
+                            if buffer == marker {
+                                clientReceivedMarker.succeed()
+                            }
+                        })
+                    )
+                }
+            }
 
-        clientConnectionChannel.writeAndFlush(payload, promise: nil)
-        try await clientReceivedMarker.futureResult.get()
+            try await performSyncHandshake(streamCreator, signal: syncSignal, serverReceived: serverReceivedSync)
 
-        let receivedSizes = clientReceived.withLockedValue { $0.map(\.readableBytes) }
-        #expect(receivedSizes == expectedSizes)
+            clientConnectionChannel.writeAndFlush(payload, promise: nil)
+            try await clientReceivedMarker.futureResult.get()
 
-        try await serverChannel.close()
+            let receivedSizes = clientReceived.withLockedValue { $0.map(\.readableBytes) }
+            #expect(receivedSizes == expectedSizes)
+
+            try await serverChannel.close()
+            try await clientChannel.close()
+        } catch {
+            serverReceivedSync.fail(error)
+            clientReceivedMarker.fail(error)
+            try? await serverChannel.close()
+            try? await clientChannel.close()
+            throw error
+        }
     }
 
     @available(anyAppleOS 27, *)
@@ -666,51 +683,72 @@ struct DatagramTests {
         ).get()
         let serverPort = serverChannel.localAddress!.port!
 
-        let clientChannel = try await createClientChannel(
-            eventLoopGroup: eventLoopGroup,
-            host: host,
-            port: 0,
-            logger: loggers.clientLogger,
-            initialPacketSize: 1350
-        ).get()
-
-        let (clientConnectionChannel, streamCreator) = try await connectOutbound(
-            clientChannel,
-            host: host,
-            port: serverPort
-        ) { connectionChannel, _ in
-            connectionChannel.eventLoop.makeCompletedFuture {
-                try connectionChannel.pipeline.syncOperations.addHandler(
-                    DatagramCapture(onDatagram: { buffer in
-                        clientReceived.withLockedValue { $0.append(buffer) }
-                        if buffer == payload {
-                            clientReceivedEcho.succeed()
-                        } else if buffer == marker {
-                            clientReceivedMarker.succeed()
-                        }
-                    })
-                )
-            }
+        let clientChannel: any Channel
+        do {
+            clientChannel = try await createClientChannel(
+                eventLoopGroup: eventLoopGroup,
+                host: host,
+                port: 0,
+                logger: loggers.clientLogger,
+                initialPacketSize: 1350
+            ).get()
+        } catch {
+            serverReceivedSync.fail(error)
+            serverConnectionChannelPromise.fail(error)
+            clientReceivedEcho.fail(error)
+            clientReceivedMarker.fail(error)
+            try? await serverChannel.close()
+            throw error
         }
 
-        try await performSyncHandshake(streamCreator, signal: syncSignal, serverReceived: serverReceivedSync)
+        do {
+            let (clientConnectionChannel, streamCreator) = try await connectOutbound(
+                clientChannel,
+                host: host,
+                port: serverPort
+            ) { connectionChannel, _ in
+                connectionChannel.eventLoop.makeCompletedFuture {
+                    try connectionChannel.pipeline.syncOperations.addHandler(
+                        DatagramCapture(onDatagram: { buffer in
+                            clientReceived.withLockedValue { $0.append(buffer) }
+                            if buffer == payload {
+                                clientReceivedEcho.succeed()
+                            } else if buffer == marker {
+                                clientReceivedMarker.succeed()
+                            }
+                        })
+                    )
+                }
+            }
 
-        clientConnectionChannel.writeAndFlush(payload, promise: nil)
-        try await clientReceivedEcho.futureResult.get()
+            try await performSyncHandshake(streamCreator, signal: syncSignal, serverReceived: serverReceivedSync)
 
-        // Send these only once the echo arrived. SwiftNetwork currently drops datagrams after
-        // filling one packet when sending them in a batch.
-        let serverConnectionChannel = try await serverConnectionChannelPromise.futureResult.get()
-        serverConnectionChannel.write(exceedsClientInitial, promise: nil)
-        serverConnectionChannel.writeAndFlush(marker, promise: nil)
-        try await clientReceivedMarker.futureResult.get()
+            clientConnectionChannel.writeAndFlush(payload, promise: nil)
+            try await clientReceivedEcho.futureResult.get()
 
-        // The echo (1250 bytes) and the marker (6 bytes) arrive.
-        // The 1400-byte datagram was silently dropped due to its size.
-        let receivedSizes = clientReceived.withLockedValue { $0.map(\.readableBytes) }
-        #expect(receivedSizes == [1250, 6])
+            // Send these only once the echo arrived. SwiftNetwork currently drops datagrams after
+            // filling one packet when sending them in a batch.
+            let serverConnectionChannel = try await serverConnectionChannelPromise.futureResult.get()
+            serverConnectionChannel.write(exceedsClientInitial, promise: nil)
+            serverConnectionChannel.writeAndFlush(marker, promise: nil)
+            try await clientReceivedMarker.futureResult.get()
 
-        try await serverChannel.close()
+            // The echo (1250 bytes) and the marker (6 bytes) arrive.
+            // The 1400-byte datagram was silently dropped due to its size.
+            let receivedSizes = clientReceived.withLockedValue { $0.map(\.readableBytes) }
+            #expect(receivedSizes == [1250, 6])
+
+            try await serverChannel.close()
+            try await clientChannel.close()
+        } catch {
+            serverReceivedSync.fail(error)
+            serverConnectionChannelPromise.fail(error)
+            clientReceivedEcho.fail(error)
+            clientReceivedMarker.fail(error)
+            try? await serverChannel.close()
+            try? await clientChannel.close()
+            throw error
+        }
     }
 
     /// Attaching a stream's flow needs no event context held, and a datagram's `channelRead` runs

@@ -114,7 +114,7 @@ func withConsumerPair<
     Server: QUICStreamConsumer & Sendable,
     Result
 >(
-    eventLoopGroup: any EventLoopGroup = MultiThreadedEventLoopGroup.singleton,
+    eventLoopGroup: (any EventLoopGroup)? = nil,
     host: String = "127.0.0.1",
     maxIdleTimeout: Duration = .seconds(30),
     initialMaxStreamsBidi: Int = 8,
@@ -124,25 +124,38 @@ func withConsumerPair<
     onServerConnection: @escaping @Sendable (_ connection: QUICStreamConnection<Server>) -> Void = { _ in },
     _ body: (_ pair: ConsumerPair<Client, Server>) async throws -> Result
 ) async throws -> Result {
-    let pair = try await makeConsumerPair(
-        eventLoopGroup: eventLoopGroup,
-        host: host,
-        maxIdleTimeout: maxIdleTimeout,
-        initialMaxStreamsBidi: initialMaxStreamsBidi,
-        initialMaxStreamsUni: initialMaxStreamsUni,
-        makeClientConsumer: { _ in client },
-        makeServerConsumer: { connection in
-            onServerConnection(connection)
-            return server
-        }
-    )
+    // Isolate each test onto its own event loop so high-stream-count tests cannot starve
+    // I/O reads on `MultiThreadedEventLoopGroup.singleton` for concurrent tests.
+    let ownedGroup = eventLoopGroup == nil ? MultiThreadedEventLoopGroup(numberOfThreads: 1) : nil
+    let group = eventLoopGroup ?? ownedGroup!
 
     do {
-        let value = try await body(pair)
-        try await pair.close()
+        let pair = try await makeConsumerPair(
+            eventLoopGroup: group,
+            host: host,
+            maxIdleTimeout: maxIdleTimeout,
+            initialMaxStreamsBidi: initialMaxStreamsBidi,
+            initialMaxStreamsUni: initialMaxStreamsUni,
+            makeClientConsumer: { _ in client },
+            makeServerConsumer: { connection in
+                onServerConnection(connection)
+                return server
+            }
+        )
+
+        let value: Result
+        do {
+            value = try await body(pair)
+            try await pair.close()
+        } catch {
+            try? await pair.close()
+            throw error
+        }
+
+        try await ownedGroup?.shutdownGracefully()
         return value
     } catch {
-        try? await pair.close()
+        try? await ownedGroup?.shutdownGracefully()
         throw error
     }
 }
