@@ -879,8 +879,12 @@ final class StreamingClientHandler: ChannelInboundHandler {
         self.receivedBytes += buffer.readableBytes
         self.buffer.writeBuffer(&buffer)
         if self.receivedBytes == self.expectedBytes {
-            let str = String(buffer: self.buffer)
-            XCTAssert(str.hasSuffix("Success"), "Received unexpected response: \(str)")
+            let suffixLength = "Success".utf8.count
+            let suffix = self.buffer.getString(
+                at: self.buffer.writerIndex - suffixLength,
+                length: suffixLength
+            )
+            XCTAssertEqual(suffix, "Success", "Received unexpected response suffix: \(suffix ?? "<nil>")")
         }
         self.gotResponse = true
 

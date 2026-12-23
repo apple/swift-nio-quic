@@ -29,10 +29,14 @@ final class AsyncStreamingTests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws {
-        let (_, serverChannel, serverMux, clientMux) = try await makeClientAndServerPair(
+        let (clientChannel, serverChannel, serverMux, clientMux) = try await makeClientAndServerPair(
             initialMaxData: max(100_000_000, totalBytes * 2),
             initialMaxStreamDataBidi: max(10_000_000, totalBytes * 2)
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let connection = try await clientMux.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -115,10 +119,6 @@ final class AsyncStreamingTests: XCTestCase {
         try await self.runAsyncBodyTransfer(totalBytes: 1_048_576, chunkSize: 1_024)
     }
 
-    func testAsyncBodySustained1MB() async throws {
-        try await self.runAsyncBodyTransfer(totalBytes: 1_048_576, chunkSize: 1_024)
-    }
-
     func testAsyncBodySustained5MB() async throws {
         try await self.runAsyncBodyTransfer(totalBytes: 5_242_880, chunkSize: 1_024)
     }
@@ -161,9 +161,13 @@ final class AsyncStreamingTests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws {
-        let (_, serverChannel, serverMux, clientMux) = try await makeClientAndServerPair(
+        let (clientChannel, serverChannel, serverMux, clientMux) = try await makeClientAndServerPair(
             initialMaxStreamsBidi: max(inFlight * 2, 200)
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let connection = try await clientMux.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
