@@ -858,7 +858,7 @@ struct StreamTableTests {
         let recording = StreamRecording()
 
         try await withConsumerPair(
-            maxIdleTimeout: .seconds(2),
+            maxIdleTimeout: .seconds(1),
             client: RecordConsumer(recording: recording),
             server: EchoConsumer()
         ) { pair in

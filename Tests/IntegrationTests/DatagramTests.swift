@@ -554,7 +554,7 @@ struct DatagramTests {
         let marker = ByteBuffer(string: "marker")
 
         let serverReceivedSync = eventLoopGroup.any().makePromise(of: Void.self)
-        let clientReceivedMarker = makePromise(of: Void.self, timeout: .seconds(15))
+        let clientReceivedMarker = makePromise(of: Void.self, timeout: .seconds(5))
         let clientReceived = NIOLockedValueBox<[ByteBuffer]>([])
 
         let serverChannel = try await createServerChannel(
@@ -652,8 +652,8 @@ struct DatagramTests {
 
         let serverReceivedSync = eventLoopGroup.any().makePromise(of: Void.self)
         let serverConnectionChannelPromise = eventLoopGroup.any().makePromise(of: (any Channel).self)
-        let clientReceivedEcho = makePromise(of: Void.self, timeout: .seconds(15))
-        let clientReceivedMarker = makePromise(of: Void.self, timeout: .seconds(15))
+        let clientReceivedEcho = makePromise(of: Void.self, timeout: .seconds(5))
+        let clientReceivedMarker = makePromise(of: Void.self, timeout: .seconds(5))
         let clientReceived = NIOLockedValueBox<[ByteBuffer]>([])
 
         let serverChannel = try await createServerChannel(
