@@ -109,6 +109,7 @@ struct DatagramTests {
         #expect(clientReceived == payload)
 
         try await serverChannel.close()
+        try await clientChannel.close()
         try await noMoreConnectionsPromise.futureResult.get()
     }
 
@@ -188,6 +189,7 @@ struct DatagramTests {
         #expect(clientReceived == payload)
 
         try await serverChannel.close()
+        try await clientChannel.close()
         try await noMoreConnectionsPromise.futureResult.get()
     }
 
@@ -245,6 +247,7 @@ struct DatagramTests {
         #expect(clientReceived == payload)
 
         try await serverChannel.close()
+        try await clientChannel.close()
         try await noMoreConnectionsPromise.futureResult.get()
     }
 
@@ -313,6 +316,7 @@ struct DatagramTests {
         #expect(clientReceived == response)
 
         try await serverChannel.close()
+        try await clientChannel.close()
         try await noMoreConnectionsPromise.futureResult.get()
     }
 
@@ -329,6 +333,8 @@ struct DatagramTests {
 
         let serverConnectionChannelPromise = eventLoopGroup.any().makePromise(of: (any Channel).self)
         let serverReceivedClientToServer = eventLoopGroup.any().makePromise(of: Void.self)
+        let serverReceivedSecondClientToServer = eventLoopGroup.any().makePromise(of: Void.self)
+        let secondClientToServer = ByteBuffer(string: "second client to server datagram")
         // Expected to stay empty.
         let clientReceivedDatagrams = NIOLockedValueBox<[ByteBuffer]>([])
         // No errors are expected on either connection channel.
@@ -350,6 +356,8 @@ struct DatagramTests {
                         DatagramCapture(onDatagram: { buffer in
                             if buffer == clientToServer {
                                 serverReceivedClientToServer.succeed()
+                            } else if buffer == secondClientToServer {
+                                serverReceivedSecondClientToServer.succeed()
                             }
                         })
                     )
@@ -403,12 +411,17 @@ struct DatagramTests {
         clientConnectionChannel.writeAndFlush(clientToServer, promise: nil)
         try await serverReceivedClientToServer.futureResult.get()
 
-        // server -> client: dropped on send, because the client advertised 0.
+        // server -> client: rejected on send, because the client advertised 0.
         let serverConnectionChannel = try await serverConnectionChannelPromise.futureResult.get()
-        serverConnectionChannel.writeAndFlush(serverToClient, promise: nil)
+        let serverWriteResult = eventLoopGroup.any().makePromise(of: Void.self)
+        serverConnectionChannel.writeAndFlush(serverToClient, promise: serverWriteResult)
+        await #expect(throws: QUICError.peerDoesNotAcceptDatagrams) {
+            try await serverWriteResult.futureResult.get()
+        }
 
-        // Give the datagram a chance to (not) arrive; the connection should stay open.
-        try await Task.sleep(for: .seconds(2))
+        // Send a second datagram client -> server to prove the connection is still open and functional.
+        clientConnectionChannel.writeAndFlush(secondClientToServer, promise: nil)
+        try await serverReceivedSecondClientToServer.futureResult.get()
 
         let clientReceived = clientReceivedDatagrams.withLockedValue { $0 }
         #expect(
@@ -423,6 +436,7 @@ struct DatagramTests {
         #expect(errors.isEmpty, "unexpected error(s) on a connection channel: \(errors)")
 
         try await serverChannel.close()
+        try await clientChannel.close()
     }
 
     /// A datagram larger than the peer's advertised `max_datagram_frame_size` is rejected locally,
@@ -534,6 +548,7 @@ struct DatagramTests {
         #expect(errors.isEmpty, "unexpected error(s) on a connection channel: \(errors)")
 
         try await serverChannel.close()
+        try await clientChannel.close()
     }
 
     @available(anyAppleOS 27, *)
@@ -824,6 +839,7 @@ struct DatagramTests {
         #expect(serverReceived == request)
 
         try await serverChannel.close()
+        try await clientChannel.close()
         try await noMoreConnectionsPromise.futureResult.get()
     }
 }
