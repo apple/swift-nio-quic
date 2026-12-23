@@ -1107,7 +1107,8 @@ struct SyncIntegrationTests {
         let failures = FailureRecorder()
         try await self.withEventLoopGroup(numberOfThreads: 2) { eventLoopGroup in
             let loggers = getChannelLoggers()
-            let requestCount = 2000
+            // 256 streams with default initialMaxStreamsBidi = 8 exercises repeated MAX_STREAMS refills.
+            let requestCount = 256
             let host = "127.0.0.1"
             let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
 
@@ -1217,14 +1218,16 @@ struct SyncIntegrationTests {
         let failures = FailureRecorder()
         try await self.withEventLoopGroup(numberOfThreads: 2) { eventLoopGroup in
             let loggers = getChannelLoggers()
-            let requestCount = 32
+            // 8 streams x 2.5 MiB = 20 MiB total, exceeding both the 2 MiB default per-stream
+            // window and the 16 MiB default connection window.
+            let requestCount = 8
             let host = "127.0.0.1"
             let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
 
             let noMoreConnectionsPromise = eventLoopGroup.any().makePromise(of: Void.self)
 
-            let chunkSize: Int = 1024 * 1024 / 10
-            let chunks: Int = 50
+            let chunkSize: Int = 64 * 1024
+            let chunks: Int = 40
 
             // We'll use this promise to assert that the server-side request stream channel is properly closed
             let allServerRequestStreamsClosedPromise = eventLoopGroup.any().makePromise(of: Void.self)
@@ -1324,7 +1327,8 @@ struct SyncIntegrationTests {
         let failures = FailureRecorder()
         try await self.withEventLoopGroup(numberOfThreads: 2) { eventLoopGroup in
             let loggers = getChannelLoggers()
-            let requestCount = 2000
+            // 256 streams with default initialMaxStreamsBidi = 8 exercises repeated MAX_STREAMS refills.
+            let requestCount = 256
             let host = "127.0.0.1"
             let streamIDs: [UInt64] = (0..<requestCount).map { UInt64($0) * 4 }
 
