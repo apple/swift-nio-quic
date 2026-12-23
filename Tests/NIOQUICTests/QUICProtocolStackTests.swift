@@ -139,7 +139,11 @@ final class QUICProtocolStackTests: XCTestCase {
 
         let loggers = getChannelLoggers()
         let (serverChannel, serverMultiplexer) = try await buildServerChannel(logger: loggers.serverLogger)
-        let (_, clientMultiplexer) = try await buildClientChannel(logger: loggers.clientLogger)
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(logger: loggers.clientLogger)
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -194,7 +198,11 @@ final class QUICProtocolStackTests: XCTestCase {
     func testClosingStreamRemovesPipelineHandlers() async throws {
         let loggers = self.getChannelLoggers()
         let (serverChannel, serverMultiplexer) = try await self.buildServerChannel(logger: loggers.serverLogger)
-        let (_, clientMultiplexer) = try await self.buildClientChannel(logger: loggers.clientLogger)
+        let (clientChannel, clientMultiplexer) = try await self.buildClientChannel(logger: loggers.clientLogger)
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -252,7 +260,11 @@ final class QUICProtocolStackTests: XCTestCase {
 
         let loggers = getChannelLoggers()
         let (serverChannel, serverMultiplexer) = try await buildServerChannel(logger: loggers.serverLogger)
-        let (_, clientMultiplexer) = try await buildClientChannel(logger: loggers.clientLogger)
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(logger: loggers.clientLogger)
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -302,13 +314,15 @@ final class QUICProtocolStackTests: XCTestCase {
                 }
             }
             let clientResponses = Atomic(0)
+            let clientReceivedResponse = serverChannel.eventLoop.makePromise(of: Void.self)
+            defer { clientReceivedResponse.fail(ChannelError.alreadyClosed) }
             group.addTask {
                 for await stream in clientConnection.inboundStreams {
                     try await stream.executeThenClose { inbound, outbound in
                         for try await buffer in inbound {
                             XCTAssertEqual(buffer, .init(string: "Response to client"))
                             clientResponses.wrappingAdd(1, ordering: .sequentiallyConsistent)
-                            try clientMultiplexer.eventLoop.close()
+                            clientReceivedResponse.succeed()
                         }
                     }
                 }
@@ -328,7 +342,13 @@ final class QUICProtocolStackTests: XCTestCase {
             try await clientStream.executeThenClose { inbound, outbound in
                 try await outbound.write(.init(string: "Message to server"))
                 outbound.finish()
-                try await Task.sleep(for: .milliseconds(300))
+                let responseTimeout = serverChannel.eventLoop.scheduleTask(in: .seconds(5)) {
+                    clientReceivedResponse.fail(
+                        TestTimeoutError(description: "Timed out waiting for server unidirectional response stream")
+                    )
+                }
+                defer { responseTimeout.cancel() }
+                try await clientReceivedResponse.futureResult.get()
             }
             XCTAssertEqual(clientResponses.load(ordering: .sequentiallyConsistent), 1)
             group.cancelAll()
@@ -345,7 +365,11 @@ final class QUICProtocolStackTests: XCTestCase {
                 bufferedBytesInInitializer.withLockedValue { $0 = bufferedBytes }
             }
         )
-        let (_, clientMultiplexer) = try await buildClientChannel(logger: loggers.clientLogger)
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(logger: loggers.clientLogger)
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
             remoteAddress: serverChannel.localAddress!,
@@ -363,7 +387,8 @@ final class QUICProtocolStackTests: XCTestCase {
             }
         )
 
-        let receivedMessage = NIOLockedValueBox<ByteBuffer?>(nil)
+        let receivedMessage = serverChannel.eventLoop.makePromise(of: ByteBuffer.self)
+        defer { receivedMessage.fail(ChannelError.alreadyClosed) }
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 for await connection in serverMultiplexer.inboundConnections {
@@ -373,7 +398,7 @@ final class QUICProtocolStackTests: XCTestCase {
                             for try await buffer in inbound {
                                 message.writeImmutableBuffer(buffer)
                             }
-                            receivedMessage.withLockedValue { $0 = message }
+                            receivedMessage.succeed(message)
                         }
                     }
                 }
@@ -391,18 +416,21 @@ final class QUICProtocolStackTests: XCTestCase {
                     )
                 }
             }
-            try await clientStream.executeThenClose { _, outbound in
+            let message = try await clientStream.executeThenClose { _, outbound in
                 try await outbound.write(ByteBuffer(string: "Message to server"))
                 outbound.finish()
-                // Keep the stream open until the server has the whole message, for at most five seconds.
-                var attempts = 0
-                while receivedMessage.withLockedValue({ $0 }) == nil, attempts < 500 {
-                    try await Task.sleep(for: .milliseconds(10))
-                    attempts += 1
+                let receivedMessageTimeout = serverChannel.eventLoop.scheduleTask(in: .seconds(5)) {
+                    receivedMessage.fail(
+                        TestTimeoutError(
+                            description: "Timed out waiting for server to receive unidirectional stream message"
+                        )
+                    )
                 }
+                defer { receivedMessageTimeout.cancel() }
+                return try await receivedMessage.futureResult.get()
             }
 
-            XCTAssertEqual(receivedMessage.withLockedValue { $0 }, ByteBuffer(string: "Message to server"))
+            XCTAssertEqual(message, ByteBuffer(string: "Message to server"))
             XCTAssertEqual(bufferedBytesInInitializer.withLockedValue { $0 }, 0)
             group.cancelAll()
         }
@@ -413,10 +441,14 @@ final class QUICProtocolStackTests: XCTestCase {
 
         let loggers = getChannelLoggers()
         let (serverChannel, serverMultiplexer) = try await buildServerChannel(logger: loggers.serverLogger)
-        let (_, clientMultiplexer) = try await buildClientChannel(
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(
             logger: loggers.clientLogger,
             maxIdleTimeout: idleTimeout
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -487,9 +519,13 @@ final class QUICProtocolStackTests: XCTestCase {
                 connectionChannelBox.withLockedValue { $0 = connectionChannel }
             }
         )
-        let (_, clientMultiplexer) = try await buildClientChannel(
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(
             logger: loggers.clientLogger
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -630,7 +666,6 @@ final class QUICProtocolStackTests: XCTestCase {
                         responses.wrappingAdd(1, ordering: .sequentiallyConsistent)
                     }
                 }
-                try await Task.sleep(for: .milliseconds(5))
             }
             XCTAssertEqual(responses.load(ordering: .sequentiallyConsistent), connectionCount)
             group.cancelAll()
@@ -812,6 +847,10 @@ final class QUICProtocolStackTests: XCTestCase {
             initialMaxUnidirectionalStreams: requestCount
         )
         let (clientChannel, clientMultiplexer) = try await buildClientChannel(logger: loggers.clientLogger)
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let connection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -822,7 +861,8 @@ final class QUICProtocolStackTests: XCTestCase {
         )
 
         let processedStreams = Counter()
-        let allStreamsSent = Atomic<Bool>(false)
+        let allProcessed = serverChannel.eventLoop.makePromise(of: Void.self)
+        defer { allProcessed.fail(ChannelError.alreadyClosed) }
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 for await connection in serverMultiplexer.inboundConnections {
@@ -831,7 +871,9 @@ final class QUICProtocolStackTests: XCTestCase {
                             for try await buffer in inbound {
                                 let str = String(decoding: Array(buffer: buffer), as: Unicode.UTF8.self)
                                 XCTAssert(str.starts(with: "GET /foo/"))
-                                processedStreams.increment()
+                                if processedStreams.increment() == requestCount {
+                                    allProcessed.succeed()
+                                }
                             }
                         }
                     }
@@ -855,20 +897,16 @@ final class QUICProtocolStackTests: XCTestCase {
                     outbound.finish()
                 }
             }
-            allStreamsSent.store(true, ordering: .sequentiallyConsistent)
 
-            // Give it 4 seconds for all of the streams to be processed
-            let startTime = ContinuousClock.now
-            while processedStreams.load() < requestCount {
-                let elapsed = ContinuousClock.now - startTime
-                if elapsed > .seconds(4) {
-                    XCTFail(
-                        "Test timed out, only \(processedStreams.load())/\(requestCount) streams processed"
+            let allProcessedTimeout = serverChannel.eventLoop.scheduleTask(in: .seconds(4)) {
+                allProcessed.fail(
+                    TestTimeoutError(
+                        description: "Test timed out, only \(processedStreams.load())/\(requestCount) streams processed"
                     )
-                    break
-                }
-                try await Task.sleep(for: .milliseconds(10))
+                )
             }
+            defer { allProcessedTimeout.cancel() }
+            try await allProcessed.futureResult.get()
             XCTAssertEqual(processedStreams.load(), requestCount)
             group.cancelAll()
         }
@@ -945,6 +983,10 @@ final class QUICProtocolStackTests: XCTestCase {
         let loggers = getChannelLoggers()
         let (serverChannel, serverMultiplexer) = try await buildServerChannel(logger: loggers.serverLogger)
         let (clientChannel, clientMultiplexer) = try await buildClientChannel(logger: loggers.clientLogger)
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let connection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -954,7 +996,8 @@ final class QUICProtocolStackTests: XCTestCase {
             }
         )
         let processedStreams = Counter()
-        let allStreamsSent = Atomic<Bool>(false)
+        let allProcessed = serverChannel.eventLoop.makePromise(of: Void.self)
+        defer { allProcessed.fail(ChannelError.alreadyClosed) }
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 for await connection in serverMultiplexer.inboundConnections {
@@ -963,7 +1006,9 @@ final class QUICProtocolStackTests: XCTestCase {
                             for try await buffer in inbound {
                                 let str = String(decoding: Array(buffer: buffer), as: Unicode.UTF8.self)
                                 XCTAssert(str.starts(with: "GET /foo/"))
-                                processedStreams.increment()
+                                if processedStreams.increment() == requestCount {
+                                    allProcessed.succeed()
+                                }
                             }
                         }
                     }
@@ -985,24 +1030,18 @@ final class QUICProtocolStackTests: XCTestCase {
                 try await stream.executeThenClose { inbound, outbound in
                     try await outbound.write(.init(string: "GET /foo/\(i)"))
                     outbound.finish()
-                    // Add a small delay here to make sure the stream reaches the other side
-                    try await Task.sleep(for: .milliseconds(5))
                 }
             }
-            allStreamsSent.store(true, ordering: .sequentiallyConsistent)
 
-            // Give it 4 seconds for all of the streams to be processed
-            let startTime = ContinuousClock.now
-            while processedStreams.load() < requestCount {
-                let elapsed = ContinuousClock.now - startTime
-                if elapsed > .seconds(4) {
-                    XCTFail(
-                        "Test timed out, only \(processedStreams.load())/\(requestCount) streams processed"
+            let allProcessedTimeout = serverChannel.eventLoop.scheduleTask(in: .seconds(4)) {
+                allProcessed.fail(
+                    TestTimeoutError(
+                        description: "Test timed out, only \(processedStreams.load())/\(requestCount) streams processed"
                     )
-                    break
-                }
-                try await Task.sleep(for: .milliseconds(10))
+                )
             }
+            defer { allProcessedTimeout.cancel() }
+            try await allProcessed.futureResult.get()
             XCTAssertEqual(processedStreams.load(), requestCount)
             group.cancelAll()
         }
@@ -1019,10 +1058,14 @@ final class QUICProtocolStackTests: XCTestCase {
 
         let loggers = getChannelLoggers()
         let (serverChannel, serverMultiplexer) = try await buildServerChannel(logger: loggers.serverLogger)
-        let (_, clientMultiplexer) = try await buildClientChannel(
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(
             logger: loggers.clientLogger,
             forceVersionNegotiation: true
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -1083,9 +1126,13 @@ final class QUICProtocolStackTests: XCTestCase {
             sendRetry: true
         )
 
-        let (_, clientMultiplexer) = try await buildClientChannel(
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(
             logger: loggers.clientLogger
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -1235,7 +1282,11 @@ final class QUICProtocolStackTests: XCTestCase {
     func testResetStreamErrorDeliveredToClient() async throws {
         let loggers = getChannelLoggers()
         let (serverChannel, serverMultiplexer) = try await buildServerChannel(logger: loggers.serverLogger)
-        let (_, clientMultiplexer) = try await buildClientChannel(logger: loggers.clientLogger)
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(logger: loggers.clientLogger)
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -1578,4 +1629,8 @@ private final class HandlerRemovalRecorder: ChannelInboundHandler, Sendable {
     func handlerRemoved(context: ChannelHandlerContext) {
         self._removed.withLock { $0 = true }
     }
+}
+
+private struct TestTimeoutError: Error, CustomStringConvertible {
+    let description: String
 }

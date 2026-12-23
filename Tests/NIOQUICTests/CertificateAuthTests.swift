@@ -111,9 +111,13 @@ final class CertificateAuthTests: XCTestCase {
             certificateChainFilePath: certificateFilePaths.serverCertFilePath,
             privateKeyFilePath: certificateFilePaths.serverPrivateKeyFilePath
         )
-        let (_, clientMultiplexer) = try await buildClientChannel(
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(
             trustStoreFilePath: certificateFilePaths.trustStoreFilePath
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: certs.leafName,
@@ -175,10 +179,14 @@ final class CertificateAuthTests: XCTestCase {
             certificateChainFilePath: certificateFilePaths.serverCertFilePath,
             privateKeyFilePath: certificateFilePaths.serverPrivateKeyFilePath
         )
-        let (_, clientMultiplexer) = try await buildClientChannel(
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(
             maxIdleTimeout: idleTimeout,
             trustStoreFilePath: certificateFilePaths.trustStoreFilePath
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let clientConnection = try await clientMultiplexer.createNewConnection(
             serverName: certs.leafName,
@@ -317,7 +325,6 @@ final class CertificateAuthTests: XCTestCase {
                         responses.wrappingAdd(1, ordering: .sequentiallyConsistent)
                     }
                 }
-                try await Task.sleep(for: .milliseconds(5))
             }
             XCTAssertEqual(responses.load(ordering: .sequentiallyConsistent), connectionCount)
             group.cancelAll()
@@ -447,10 +454,14 @@ final class CertificateAuthTests: XCTestCase {
         let certificateFilePathsClient = try TestCertificates().writeToTemp(
             fileTag: "testDifferentKeysShouldFailClient"
         )
-        let (_, clientMultiplexer) = try await buildClientChannel(
+        let (clientChannel, clientMultiplexer) = try await buildClientChannel(
             maxIdleTimeout: .milliseconds(2000),
             trustStoreFilePath: certificateFilePathsClient.trustStoreFilePath
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         do {
             _ = try await clientMultiplexer.createNewConnection(
