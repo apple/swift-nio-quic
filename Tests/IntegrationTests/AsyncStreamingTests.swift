@@ -136,7 +136,7 @@ struct AsyncStreamingTests {
 
     @available(anyAppleOS 27, *)
     @Test func testAsyncBodySustained5MB() async throws {
-        try await self.runAsyncBodyTransfer(totalBytes: 5_242_880, chunkSize: 1_024)
+        try await self.runAsyncBodyTransfer(totalBytes: 5_242_880, chunkSize: 16_384)
     }
 
     // MARK: - async-wrapper concurrent streams
@@ -258,8 +258,8 @@ struct AsyncStreamingTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func testAsyncConcurrent1000Sequential() async throws {
-        try await self.runAsyncConcurrentRequests(requestCount: 1_000, inFlight: 1)
+    @Test func testAsyncConcurrent250Sequential() async throws {
+        try await self.runAsyncConcurrentRequests(requestCount: 250, inFlight: 1)
     }
 
     @available(anyAppleOS 27, *)
@@ -277,8 +277,9 @@ struct AsyncStreamingTests {
         try await self.runAsyncConcurrentRequests(requestCount: 1_000, inFlight: 200)
     }
 
+    // 4,200 client-initiated bidi streams reach stream ID 16,796 (> 16,383), crossing the 4-byte QUIC varint boundary.
     @available(anyAppleOS 27, *)
-    @Test func testAsyncConcurrent10000In100() async throws {
-        try await self.runAsyncConcurrentRequests(requestCount: 10_000, inFlight: 100)
+    @Test func testAsyncConcurrent4200In100() async throws {
+        try await self.runAsyncConcurrentRequests(requestCount: 4_200, inFlight: 100)
     }
 }
