@@ -12,7 +12,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-import Crypto
 import Foundation
 import Logging
 import NIOCore
@@ -69,27 +68,16 @@ func makeClientAndServerPair(
     serverMultiplexer: QUICHandler<QUICStreamChannels>.ConnectionMultiplexer<NIOAsyncChannel<ByteBuffer, ByteBuffer>>,
     clientMultiplexer: QUICHandler<QUICStreamChannels>.ConnectionMultiplexer<Never>
 ) {
-    let certUID = UUID().uuidString
-    let publicKeyPath = FileManager.default.temporaryDirectory.appendingPathComponent(
-        "test-publickey-\(certUID).der"
-    )
-    let privateKeyPath = FileManager.default.temporaryDirectory.appendingPathComponent(
-        "test-privatekey-\(certUID).der"
-    )
-
-    let privateKey = P256.Signing.PrivateKey()
-    let publicKey = privateKey.publicKey
-
-    try privateKey.derRepresentation.write(to: privateKeyPath)
-    try publicKey.derRepresentation.write(to: publicKeyPath)
+    let publicKeyPath = Bundle.module.url(forResource: "publicKey", withExtension: "der")!.path
+    let privateKeyPath = Bundle.module.url(forResource: "privateKey", withExtension: "der")!.path
 
     switch testMode {
     case .network(let eventLoopGroup, let host):
         return try await makeNetworkClientAndServerPair(
             eventLoopGroup: eventLoopGroup,
             host: host,
-            publicKeyPath: publicKeyPath.path,
-            privateKeyPath: privateKeyPath.path,
+            publicKeyPath: publicKeyPath,
+            privateKeyPath: privateKeyPath,
             maxIdleTimeout: maxIdleTimeout,
             clientKeepAliveTime: clientKeepAliveTime,
             extraClientALPNs: extraClientALPNs,
@@ -106,8 +94,8 @@ func makeClientAndServerPair(
     case .testing(let testingEventLoop):
         return try await makeMockClientAndServerPair(
             testingEventLoop: testingEventLoop,
-            publicKeyPath: publicKeyPath.path,
-            privateKeyPath: privateKeyPath.path,
+            publicKeyPath: publicKeyPath,
+            privateKeyPath: privateKeyPath,
             maxIdleTimeout: maxIdleTimeout,
             clientKeepAliveTime: clientKeepAliveTime,
             serverMaxGracefulShutdownDuration: serverMaxGracefulShutdownDuration,
@@ -285,7 +273,7 @@ private func setUpClientConnectionMultiplexer(
         .bind(host: host, port: 0) { channel in
             channel.eventLoop.makeCompletedFuture {
                 var logger = Logger(label: "Testing Client")
-                logger.logLevel = .debug
+                logger.logLevel = .info
                 var clientConfiguration = QUICConfiguration.forClient(
                     verificationConfiguration: .rawPublicKeys(
                         publicKeyFilePath: publicKeyFilePath
@@ -297,7 +285,6 @@ private func setUpClientConnectionMultiplexer(
                 clientConfiguration.initialMaxStreamDataBidiLocal = initialMaxStreamDataBidi
                 clientConfiguration.initialMaxStreamDataBidiRemote = initialMaxStreamDataBidi
                 clientConfiguration.initialMaxStreamsBidi = initialMaxStreamsBidi
-                clientConfiguration.keyLogPath = "/tmp/quic-integration-tests-keylogs"
                 let (quicHandler, connectionMultiplexer) = try QUICHandler.makeHandlerAndConnectionMultiplexer(
                     channel: channel,
                     quicConfiguration: clientConfiguration,
@@ -336,7 +323,7 @@ private func setUpServerChannelAndConnectionMultiplexer(
     any Channel, QUICHandler<QUICStreamChannels>.ConnectionMultiplexer<NIOAsyncChannel<ByteBuffer, ByteBuffer>>
 ) {
     var mutableLogger = Logger(label: "Testing Server")
-    mutableLogger.logLevel = .debug
+    mutableLogger.logLevel = .info
     let logger = mutableLogger
     let (channel, multiplexer) = try await DatagramBootstrap(group: eventLoopGroup)
         .channelOption(ChannelOptions.maxMessagesPerRead, value: 32)

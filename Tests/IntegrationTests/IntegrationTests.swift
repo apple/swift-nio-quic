@@ -31,7 +31,11 @@ final class IntegrationTests: XCTestCase {
         // To open more streams you will need to plumb this through on the QUIC stream options. Max is 8.
         let requestCount = 6
 
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
+        let (clientChannel, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let connection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -92,7 +96,11 @@ final class IntegrationTests: XCTestCase {
         /// This means the asyncchannel is dropped.
         /// This tests that the quic connection retains ownership and takes care of shutting down the asyncchannel
         /// If it did not, the asycnchannel would fatalError in its deinit
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
+        let (clientChannel, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let connection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -162,9 +170,13 @@ final class IntegrationTests: XCTestCase {
     }
 
     func testShutdownForcefully() async throws {
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair(
+        let (clientChannel, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair(
             serverMaxGracefulShutdownDuration: .zero
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let connection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -217,7 +229,11 @@ final class IntegrationTests: XCTestCase {
     }
 
     func testCloseInput() async throws {
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
+        let (clientChannel, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let connection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -490,12 +506,16 @@ final class IntegrationTests: XCTestCase {
 
         let recorder = PacketHeaderRecorderHandler()
 
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair(
+        let (clientChannel, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair(
             extraClientALPNs: Array(repeating: "ignored", count: 1000),
             clientDebugChannelInitializer: { channel in
                 try channel.pipeline.syncOperations.addHandler(recorder, position: .first)
             }
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let connection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,
@@ -563,7 +583,11 @@ final class IntegrationTests: XCTestCase {
     // This test verifies that when we send an application close error, we don't
     // mistakenly treat our own sent error as a peer error.
     func testApplicationCloseErrorDirection() async throws {
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
+        let (clientChannel, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair()
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let serverReceivedStreamPromise = serverChannel.eventLoop.makePromise(of: Void.self)
         let clientErrorHandler = ClientApplicationCloseHandler()
@@ -647,11 +671,15 @@ final class IntegrationTests: XCTestCase {
         // connection channel must act on that: go inactive and complete its close future.
         let idleTimeout: Duration = .seconds(2)
 
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) =
+        let (clientChannel, serverChannel, serverMultiplexer, clientMultiplexer) =
             try await makeClientAndServerPair(
                 maxIdleTimeout: idleTimeout,
                 clientKeepAliveTime: nil  // No keepalives - we want idle timeout to fire
             )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         // The client's connection channel, captured from the stream channel's parent.
         let connectionChannelBox = NIOLockedValueBox<(any Channel)?>(nil)
@@ -804,10 +832,14 @@ final class IntegrationTests: XCTestCase {
         clientConnectionIDGenerator: any QUICConnectionID.Generator = QUICConnectionID.RandomGenerator(),
         serverConnectionIDGenerator: any QUICConnectionID.Generator = QUICConnectionID.RandomGenerator()
     ) async throws {
-        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair(
+        let (clientChannel, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair(
             clientConnectionIDGenerator: clientConnectionIDGenerator,
             serverConnectionIDGenerator: serverConnectionIDGenerator
         )
+        defer {
+            clientChannel.close(promise: nil)
+            serverChannel.close(promise: nil)
+        }
 
         let connection = try await clientMultiplexer.createNewConnection(
             serverName: serverChannel.localAddress!.ipAddress!,

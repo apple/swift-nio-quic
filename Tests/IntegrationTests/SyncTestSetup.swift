@@ -56,7 +56,6 @@ func createServerChannel(
         ),
         applicationProtocols: ["http/0.9"]
     )
-    quicConfiguration.keyLogPath = "/tmp/quic-sync-integration-tests-keylogs"
     quicConfiguration.maxDatagramFrameSize = maxDatagramFrameSize
     quicConfiguration.initialPacketSize = initialPacketSize
     return createQUICChannel(
